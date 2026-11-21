@@ -1,12 +1,12 @@
 <?php
 // ================================================================
 // FILE: frontend/pages/pharmacy/purchases.php
-// PHARMACY - PURCHASE MANAGEMENT V10.1
+// PHARMACY - PURCHASE MANAGEMENT V14
+// ✅ V14: MONEY FORMAT AUTO (1,000,000) kwenye inputs ZOTE za money
+// ✅ V14: JS inaweka koma automatic + inaondoa kabla ya submit
+// ✅ V13: AUTOCOMPLETE INAJAZA DATA ZOTE kutoka batch ya mwisho
+// ✅ V12: REORDER LEVEL INAWEZA KUBADILISHWA na user
 // ✅ V10.1: DISCOUNT INAPUNGUZA BUYING COST (sio selling)
-// ✅ V10.1: Discount ya jumla - Amount (default) au Percent
-// ✅ V10.1: Inventory unit_cost inakuwa baada ya discount
-// ✅ V10: Global discount kwenye purchase nzima
-// ✅ V9.2: Kila purchase inaunda NEW BATCH
 // ================================================================
 
 if (session_status() === PHP_SESSION_NONE) {
@@ -134,7 +134,6 @@ try {
     }
 } catch (Exception $e) {}
 
-// ✅ V10.1: DISCOUNT COLUMNS - discount inapunguza buying cost
 try {
     $stmt = $db->query("SHOW COLUMNS FROM purchases LIKE 'global_discount_type'");
     if ($stmt->rowCount() == 0) {
@@ -148,7 +147,6 @@ try {
     }
 } catch (Exception $e) {}
 
-// ✅ V10.1: Ongeza final_total_buying_cost kama haipo (kwa DB za zamani)
 try {
     $stmt = $db->query("SHOW COLUMNS FROM purchases LIKE 'final_total_buying_cost'");
     if ($stmt->rowCount() == 0) {
@@ -250,9 +248,54 @@ function generateUniqueInvoiceNumber($db, $prefix, $date) {
     return $prefix . '-' . $date . '-' . substr(time(), -4);
 }
 
-// ================================================================
-// HELPER: Recalculate Purchase Totals (discount inapunguza BUYING)
-// ================================================================
+function getExistingReorderLevel($db, $item_name, $item_type, $branch_id) {
+    if (empty($item_name)) return 0;
+    
+    $table = ($item_type === 'medicine') ? 'medications_inventory' : 'medical_equipment';
+    $name_col = ($item_type === 'medicine') ? 'medication_name' : 'equipment_name';
+    
+    try {
+        $stmt = $db->prepare("
+            SELECT reorder_level 
+            FROM {$table} 
+            WHERE {$name_col} = ? 
+              AND branch_id = ? 
+              AND quantity > 0 
+            ORDER BY id ASC 
+            LIMIT 1
+        ");
+        $stmt->execute([$item_name, $branch_id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        
+        if ($row && (int)$row['reorder_level'] > 0) {
+            return (int)$row['reorder_level'];
+        }
+    } catch (Exception $e) {}
+    
+    return 0;
+}
+
+function updateAllBatchesReorderLevel($db, $item_name, $item_type, $branch_id, $new_reorder) {
+    if (empty($item_name) || $new_reorder <= 0) return 0;
+    
+    $table = ($item_type === 'medicine') ? 'medications_inventory' : 'medical_equipment';
+    $name_col = ($item_type === 'medicine') ? 'medication_name' : 'equipment_name';
+    
+    try {
+        $stmt = $db->prepare("
+            UPDATE {$table} 
+            SET reorder_level = ? 
+            WHERE {$name_col} = ? 
+              AND branch_id = ?
+              AND quantity > 0
+        ");
+        $stmt->execute([$new_reorder, $item_name, $branch_id]);
+        return $stmt->rowCount();
+    } catch (Exception $e) {
+        return 0;
+    }
+}
+
 function recalculatePurchaseTotals($db, $purchase_id) {
     $stmt = $db->prepare("
         SELECT COUNT(*) as total_items, SUM(quantity) as total_quantity,
@@ -268,7 +311,6 @@ function recalculatePurchaseTotals($db, $purchase_id) {
     $total_buying_cost = (float)($totals['total_buying_cost'] ?? 0);
     $total_selling_value = (float)($totals['total_selling_value'] ?? 0);
     
-    // Pata discount info ya sasa
     $stmt = $db->prepare("SELECT global_discount_type, global_discount_value FROM purchases WHERE id = ?");
     $stmt->execute([$purchase_id]);
     $disc = $stmt->fetch(PDO::FETCH_ASSOC);
@@ -276,7 +318,6 @@ function recalculatePurchaseTotals($db, $purchase_id) {
     $discount_type = $disc['global_discount_type'] ?? 'amount';
     $discount_value = (float)($disc['global_discount_value'] ?? 0);
     
-    // ✅ V10.1: DISCOUNT INAPUNGUZA BUYING COST (sio selling)
     $global_discount_amount = 0;
     if ($discount_type === 'percent') {
         $pct = min(max($discount_value, 0), 100);
@@ -288,7 +329,6 @@ function recalculatePurchaseTotals($db, $purchase_id) {
     $final_total_buying_cost = $total_buying_cost - $global_discount_amount;
     if ($final_total_buying_cost < 0) $final_total_buying_cost = 0;
     
-    // Selling haibadiliki
     $final_total_selling_value = $total_selling_value;
     
     $stmt = $db->prepare("
@@ -394,6 +434,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
     }
     
+    // ADD MEDICINE
     if ($action === 'add_medicine') {
         $purchase_id_post = (int)($_POST['purchase_id'] ?? 0);
         $medication_name = trim($_POST['medication_name'] ?? '');
@@ -411,7 +452,23 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         if (empty($unit) && !empty($_POST['unit_manual'])) $unit = trim($_POST['unit_manual']);
         if (empty($unit) || $unit === '__other__') $unit = 'pcs';
         
-        $reorder_level = (int)($_POST['reorder_level'] ?? 10);
+        $posted_reorder = (int)($_POST['reorder_level'] ?? 10);
+        $existing_reorder = getExistingReorderLevel($db, $medication_name, 'medicine', $user_branch_id);
+        $reorder_changed = false;
+        $batches_updated = 0;
+        
+        if ($existing_reorder > 0) {
+            if ($posted_reorder > 0 && $posted_reorder !== $existing_reorder) {
+                $batches_updated = updateAllBatchesReorderLevel($db, $medication_name, 'medicine', $user_branch_id, $posted_reorder);
+                $final_reorder_level = $posted_reorder;
+                $reorder_changed = true;
+            } else {
+                $final_reorder_level = $existing_reorder;
+            }
+        } else {
+            $final_reorder_level = $posted_reorder > 0 ? $posted_reorder : 10;
+        }
+        
         $supplier = trim($_POST['supplier'] ?? '');
         $status = $_POST['status'] ?? 'active';
         
@@ -441,7 +498,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 ");
                 $stmt->execute([
                     $purchase_id_post, $medication_name, $category, $unit,
-                    $supplier, $expiry_date, $batch_number, $status, $reorder_level,
+                    $supplier, $expiry_date, $batch_number, $status, $final_reorder_level,
                     $quantity, $buying_price, $selling_price,
                     $quantity * $buying_price, $quantity * $selling_price,
                     $user_id, $user_full_name
@@ -449,7 +506,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 
                 recalculatePurchaseTotals($db, $purchase_id_post);
                 
-                $_SESSION['purchase_message'] = "✅ Medicine <strong>" . htmlspecialchars($medication_name) . "</strong> x $quantity added (Batch: $batch_number)";
+                $reorder_msg = '';
+                if ($reorder_changed) {
+                    $reorder_msg = " ⚠️ Reorder level imebadilishwa kuwa <strong>{$final_reorder_level}</strong> kwa batches ZOTE ({$batches_updated} batches updated).";
+                } elseif ($existing_reorder > 0) {
+                    $reorder_msg = " (Reorder: {$final_reorder_level} — shared by all)";
+                } else {
+                    $reorder_msg = " (Reorder: {$final_reorder_level} — new item)";
+                }
+                
+                $_SESSION['purchase_message'] = "✅ Medicine <strong>" . htmlspecialchars($medication_name) . "</strong> x $quantity added (Batch: $batch_number)$reorder_msg";
                 $_SESSION['purchase_message_type'] = 'success';
                 header('Location: purchases.php?id=' . $purchase_id_post . '&type=medicine');
                 exit;
@@ -462,6 +528,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         if (!empty($errors)) { $message = implode('<br>', $errors); $message_type = 'error'; }
     }
     
+    // ADD EQUIPMENT
     if ($action === 'add_equipment') {
         $purchase_id_post = (int)($_POST['purchase_id'] ?? 0);
         $equipment_name = trim($_POST['equipment_name'] ?? '');
@@ -479,7 +546,23 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         if (empty($unit) && !empty($_POST['unit_manual'])) $unit = trim($_POST['unit_manual']);
         if (empty($unit) || $unit === '__other__') $unit = 'pcs';
         
-        $reorder_level = (int)($_POST['reorder_level'] ?? 5);
+        $posted_reorder = (int)($_POST['reorder_level'] ?? 5);
+        $existing_reorder = getExistingReorderLevel($db, $equipment_name, 'equipment', $user_branch_id);
+        $reorder_changed = false;
+        $batches_updated = 0;
+        
+        if ($existing_reorder > 0) {
+            if ($posted_reorder > 0 && $posted_reorder !== $existing_reorder) {
+                $batches_updated = updateAllBatchesReorderLevel($db, $equipment_name, 'equipment', $user_branch_id, $posted_reorder);
+                $final_reorder_level = $posted_reorder;
+                $reorder_changed = true;
+            } else {
+                $final_reorder_level = $existing_reorder;
+            }
+        } else {
+            $final_reorder_level = $posted_reorder > 0 ? $posted_reorder : 5;
+        }
+        
         $supplier = trim($_POST['supplier'] ?? '');
         $status = $_POST['status'] ?? 'active';
         
@@ -509,7 +592,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 ");
                 $stmt->execute([
                     $purchase_id_post, $equipment_name, $category, $unit,
-                    $supplier, $expiry_date, $batch_number, $status, $reorder_level,
+                    $supplier, $expiry_date, $batch_number, $status, $final_reorder_level,
                     $quantity, $buying_price, $selling_price,
                     $quantity * $buying_price, $quantity * $selling_price,
                     $user_id, $user_full_name
@@ -517,7 +600,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 
                 recalculatePurchaseTotals($db, $purchase_id_post);
                 
-                $_SESSION['purchase_message'] = "✅ Equipment <strong>" . htmlspecialchars($equipment_name) . "</strong> x $quantity added (Batch: $batch_number)";
+                $reorder_msg = '';
+                if ($reorder_changed) {
+                    $reorder_msg = " ⚠️ Reorder level imebadilishwa kuwa <strong>{$final_reorder_level}</strong> kwa batches ZOTE ({$batches_updated} batches updated).";
+                } elseif ($existing_reorder > 0) {
+                    $reorder_msg = " (Reorder: {$final_reorder_level} — shared by all)";
+                } else {
+                    $reorder_msg = " (Reorder: {$final_reorder_level} — new item)";
+                }
+                
+                $_SESSION['purchase_message'] = "✅ Equipment <strong>" . htmlspecialchars($equipment_name) . "</strong> x $quantity added (Batch: $batch_number)$reorder_msg";
                 $_SESSION['purchase_message_type'] = 'success';
                 header('Location: purchases.php?id=' . $purchase_id_post . '&type=equipment');
                 exit;
@@ -530,7 +622,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         if (!empty($errors)) { $message = implode('<br>', $errors); $message_type = 'error'; }
     }
     
-    // ✅ V10.1: UPDATE GLOBAL DISCOUNT (inapunguza buying cost)
+    // UPDATE GLOBAL DISCOUNT
     if ($action === 'update_global_discount') {
         $purchase_id_post = (int)($_POST['purchase_id'] ?? 0);
         $discount_type = $_POST['global_discount_type'] ?? 'amount';
@@ -579,7 +671,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
     }
     
-    // COMPLETE PURCHASE - unit_cost inakuwa baada ya discount
+    // COMPLETE PURCHASE
     if ($action === 'complete_purchase') {
         $purchase_id_post = (int)($_POST['purchase_id'] ?? 0);
         
@@ -605,17 +697,26 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $stmt->execute([$purchase_id_post]);
                 $items = $stmt->fetchAll(PDO::FETCH_ASSOC);
                 
-                // ✅ V10.1: Kokotoa discount ratio kwa kila item
                 $global_discount = (float)($purchase['global_discount_amount'] ?? 0);
                 $total_buying = (float)($purchase['total_buying_cost'] ?? 0);
                 $discount_ratio = ($total_buying > 0) ? ($global_discount / $total_buying) : 0;
                 
                 $batches_created = 0;
+                $reorder_updates = 0;
+                
                 foreach ($items as $item) {
-                    // ✅ unit_cost inapunguzwa kwa discount ratio
                     $final_unit_cost = $item['buying_price'] * (1 - $discount_ratio);
                     
-                    if ($item['item_type'] === 'medicine') {
+                    $item_type = $item['item_type'];
+                    $final_item_reorder = (int)($item['item_reorder_level'] ?: 10);
+                    
+                    $existing_reorder = getExistingReorderLevel($db, $item['item_name'], $item_type, $purchase['branch_id']);
+                    if ($existing_reorder > 0 && $final_item_reorder !== $existing_reorder) {
+                        $updated = updateAllBatchesReorderLevel($db, $item['item_name'], $item_type, $purchase['branch_id'], $final_item_reorder);
+                        $reorder_updates += $updated;
+                    }
+                    
+                    if ($item_type === 'medicine') {
                         $stmt = $db->prepare("
                             INSERT INTO medications_inventory 
                             (medication_name, category, unit, quantity, reorder_level, 
@@ -628,9 +729,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             $item['item_category'] ?: 'Other', 
                             $item['item_unit'] ?: 'pcs',
                             $item['quantity'], 
-                            $item['item_reorder_level'] ?: 10,
-                            $final_unit_cost,  // ✅ Baada ya discount
-                            $item['selling_price'],  // Selling haibadiliki
+                            $final_item_reorder,
+                            $final_unit_cost,
+                            $item['selling_price'],
                             $item['item_supplier'],
                             $item['item_expiry_date'], 
                             $item['item_batch_number'],
@@ -653,8 +754,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             $item['item_category'] ?: 'Other', 
                             $item['item_unit'] ?: 'pcs',
                             $item['quantity'], 
-                            $item['item_reorder_level'] ?: 5,
-                            $final_unit_cost,  // ✅ Baada ya discount
+                            $final_item_reorder,
+                            $final_unit_cost,
                             $item['selling_price'],
                             $item['item_supplier'],
                             $item['item_expiry_date'], 
@@ -678,7 +779,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $discount_msg = " (Discount: TSh " . number_format($purchase['global_discount_amount']) . " imepunguza buying cost)";
                 }
                 
-                $_SESSION['purchase_message'] = "✅ Purchase <strong>{$purchase['invoice_number']}</strong> completed! ($batches_created batches created)$discount_msg";
+                $reorder_msg = '';
+                if ($reorder_updates > 0) {
+                    $reorder_msg = " ⚠️ Reorder level ya batches {$reorder_updates} ilibadilishwa.";
+                }
+                
+                $_SESSION['purchase_message'] = "✅ Purchase <strong>{$purchase['invoice_number']}</strong> completed! ($batches_created batches created)$discount_msg$reorder_msg";
                 $_SESSION['purchase_message_type'] = 'success';
                 header('Location: purchases.php?id=' . $purchase_id_post . '&type=' . $purchase['purchase_type']);
                 exit;
@@ -826,30 +932,50 @@ if ($purchase_id > 0) {
         $purchase_items = $stmt->fetchAll(PDO::FETCH_ASSOC);
         
         $stmt = $db->prepare("
-            SELECT mi.*
+            SELECT 
+                mi.medication_name, mi.id, mi.category, mi.unit, mi.reorder_level,
+                mi.selling_price, mi.unit_cost AS buying_price, mi.supplier,
+                mi.batch_number AS last_batch_number,
+                COUNT(DISTINCT mi2.id) AS batch_count,
+                SUM(mi2.quantity) AS total_quantity
             FROM medications_inventory mi
             INNER JOIN (
-                SELECT medication_name, MAX(id) as max_id
+                SELECT medication_name, MAX(id) AS max_id
                 FROM medications_inventory
-                WHERE branch_id = ? AND status = 'active'
+                WHERE branch_id = ? AND quantity > 0
                 GROUP BY medication_name
             ) latest ON mi.id = latest.max_id
-            WHERE mi.branch_id = ? AND mi.status = 'active'
+            LEFT JOIN medications_inventory mi2
+                ON mi2.medication_name = mi.medication_name
+               AND mi2.branch_id = mi.branch_id
+               AND mi2.quantity > 0
+            WHERE mi.branch_id = ? AND mi.quantity > 0
+            GROUP BY mi.medication_name, mi.id
             ORDER BY mi.medication_name
         ");
         $stmt->execute([$user_branch_id, $user_branch_id]);
         $all_medicines = $stmt->fetchAll(PDO::FETCH_ASSOC);
         
         $stmt = $db->prepare("
-            SELECT me.*
+            SELECT 
+                me.equipment_name, me.id, me.category, me.unit, me.reorder_level,
+                me.selling_price, me.unit_cost AS buying_price, me.supplier,
+                me.batch_number AS last_batch_number,
+                COUNT(DISTINCT me2.id) AS batch_count,
+                SUM(me2.quantity) AS total_quantity
             FROM medical_equipment me
             INNER JOIN (
-                SELECT equipment_name, MAX(id) as max_id
+                SELECT equipment_name, MAX(id) AS max_id
                 FROM medical_equipment
-                WHERE branch_id = ? AND status = 'active'
+                WHERE branch_id = ? AND quantity > 0
                 GROUP BY equipment_name
             ) latest ON me.id = latest.max_id
-            WHERE me.branch_id = ? AND me.status = 'active'
+            LEFT JOIN medical_equipment me2
+                ON me2.equipment_name = me.equipment_name
+               AND me2.branch_id = me.branch_id
+               AND me2.quantity > 0
+            WHERE me.branch_id = ? AND me.quantity > 0
+            GROUP BY me.equipment_name, me.id
             ORDER BY me.equipment_name
         ");
         $stmt->execute([$user_branch_id, $user_branch_id]);
@@ -917,6 +1043,36 @@ try {
     $stmt->execute([$user_id]);
     $unread_notifications = $stmt->fetch(PDO::FETCH_ASSOC)['total'] ?? 0;
 } catch (Exception $e) {}
+
+$med_reorder_map = [];
+foreach ($all_medicines as $med) {
+    $med_reorder_map[strtolower(trim($med['medication_name']))] = [
+        'reorder_level' => (int)$med['reorder_level'],
+        'batch_count' => (int)$med['batch_count'],
+        'total_quantity' => (int)$med['total_quantity'],
+        'category' => $med['category'],
+        'unit' => $med['unit'],
+        'selling_price' => (float)$med['selling_price'],
+        'buying_price' => (float)$med['buying_price'],
+        'supplier' => $med['supplier'],
+        'last_batch_number' => $med['last_batch_number']
+    ];
+}
+
+$equip_reorder_map = [];
+foreach ($all_equipment as $eq) {
+    $equip_reorder_map[strtolower(trim($eq['equipment_name']))] = [
+        'reorder_level' => (int)$eq['reorder_level'],
+        'batch_count' => (int)$eq['batch_count'],
+        'total_quantity' => (int)$eq['total_quantity'],
+        'category' => $eq['category'],
+        'unit' => $eq['unit'],
+        'selling_price' => (float)$eq['selling_price'],
+        'buying_price' => (float)$eq['buying_price'],
+        'supplier' => $eq['supplier'],
+        'last_batch_number' => $eq['last_batch_number']
+    ];
+}
 
 $profile_pic_url = !empty($profile_pic) ? '/dispensary_system/frontend/assets/uploads/profiles/' . $profile_pic : '/dispensary_system/frontend/assets/uploads/profiles/default_avatar.png';
 $logo_path = '/dispensary_system/frontend/assets/uploads/profiles/braick_logo.PNG';
@@ -1266,6 +1422,72 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
         box-shadow: 0 0 0 3px rgba(11, 94, 215, 0.1);
     }
     
+    .form-control-pp.auto-filled {
+        background: #ECFDF5 !important;
+        border-color: #059669 !important;
+        color: #065F46 !important;
+        font-weight: 600;
+    }
+    [data-theme="dark"] .form-control-pp.auto-filled {
+        background: #1A3A2A !important;
+        color: #34D399 !important;
+        border-color: #059669 !important;
+    }
+    
+    .form-control-pp.editable-reorder {
+        background: #FFFBEB !important;
+        border-color: #D97706 !important;
+        color: #92400E !important;
+        font-weight: 700;
+    }
+    [data-theme="dark"] .form-control-pp.editable-reorder {
+        background: #78350F !important;
+        color: #FCD34D !important;
+        border-color: #D97706 !important;
+    }
+    
+    /* ✅ V14: MONEY INPUT STYLE */
+    .form-control-pp.money-input {
+        font-family: 'JetBrains Mono', monospace;
+        font-weight: 600;
+        letter-spacing: 0.02em;
+        text-align: right;
+    }
+    
+    .reorder-info-note {
+        font-size: 0.65rem;
+        display: none;
+        margin-top: 4px;
+        font-weight: 600;
+        align-items: center;
+        gap: 4px;
+        padding: 4px 8px;
+        border-radius: 6px;
+    }
+    .reorder-info-note.show { display: flex; }
+    
+    .reorder-info-note.existing {
+        background: #FFFBEB;
+        color: #92400E;
+        border: 1px dashed #D97706;
+    }
+    [data-theme="dark"] .reorder-info-note.existing {
+        background: #78350F;
+        color: #FCD34D;
+        border-color: #D97706;
+    }
+    
+    .reorder-info-note.new {
+        background: #E8F0FE;
+        color: #0A4CA8;
+        border: 1px dashed #0B5ED7;
+    }
+    [data-theme="dark"] .reorder-info-note.new {
+        background: #1E3A5F;
+        color: #6EA8FE;
+        border-color: #0B5ED7;
+    }
+    
     .form-actions-pp {
         display: flex; gap: 10px; margin-top: 18px;
         padding-top: 14px;
@@ -1291,14 +1513,14 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
         border: 2px solid var(--pp-border-color);
         border-top: none;
         border-radius: 0 0 8px 8px;
-        z-index: 100; max-height: 200px; overflow-y: auto;
+        z-index: 100; max-height: 300px; overflow-y: auto;
         display: none;
         box-shadow: 0 8px 30px rgba(0,0,0,0.12);
     }
     .autocomplete-list-pp.show { display: block; }
     
     .autocomplete-item-pp {
-        padding: 8px 14px; cursor: pointer;
+        padding: 10px 14px; cursor: pointer;
         border-bottom: 1px solid var(--pp-border-color);
         font-size: 0.82rem;
         color: var(--pp-text-primary);
@@ -1309,6 +1531,18 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
     .autocomplete-item-pp .item-detail-pp {
         font-size: 0.65rem; color: var(--pp-text-muted);
         display: block;
+        margin-top: 2px;
+    }
+    
+    .autocomplete-item-pp .existing-badge-pp {
+        display: inline-block;
+        background: #D1FAE5;
+        color: #059669;
+        padding: 1px 6px;
+        border-radius: 8px;
+        font-size: 0.55rem;
+        font-weight: 700;
+        margin-left: 4px;
     }
     
     .batch-info-pp {
@@ -1318,6 +1552,13 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
         margin-top: 4px;
     }
     .batch-info-pp strong { color: #0B5ED7; }
+    
+    .batch-info-pp.existing {
+        background: #D1FAE5;
+        border-color: #059669;
+        color: #065F46;
+    }
+    .batch-info-pp.existing strong { color: #059669; }
     
     .table-wrapper-pp { overflow-x: auto; }
     
@@ -1389,8 +1630,6 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
         position: relative; z-index: 1000000;
     }
     
-    .modal-content-pp.modal-pdf { max-width: 900px; background: white; padding: 20px; }
-    
     .modal-header-pp {
         display: flex; justify-content: space-between;
         align-items: center; padding-bottom: 12px;
@@ -1457,23 +1696,6 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
         box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.1);
     }
     
-    .btn-print-invoice-pp {
-        background: #0B5ED7; color: white;
-        padding: 8px 20px; border-radius: 8px;
-        font-weight: 600; font-size: 0.85rem;
-        border: none; cursor: pointer;
-        display: inline-flex; align-items: center; gap: 6px;
-    }
-    .btn-print-invoice-pp:hover { background: #0A4CA8; }
-    
-    .btn-close-modal-pdf-pp {
-        background: transparent; color: #64748B;
-        border: 2px solid #E2E8F0;
-        padding: 8px 20px; border-radius: 8px;
-        font-weight: 600; font-size: 0.85rem; cursor: pointer;
-    }
-    .btn-close-modal-pdf-pp:hover { border-color: #DC2626; color: #DC2626; }
-    
     .admin-badge-pp {
         background: linear-gradient(135deg, #7C3AED, #6D28D9);
         color: white; padding: 2px 10px; border-radius: 20px;
@@ -1508,7 +1730,6 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
     
     input.numeric-only { text-align: left; letter-spacing: 0.5px; }
     
-    /* ✅ V10.1: DISCOUNT SECTION - inapunguza BUYING COST */
     .discount-section-pp {
         background: linear-gradient(135deg, #FEF3C7, #FDE68A);
         border: 3px solid #D97706;
@@ -1581,9 +1802,7 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
         white-space: nowrap;
     }
     
-    .discount-mode-btn:hover {
-        background: #FEF3C7;
-    }
+    .discount-mode-btn:hover { background: #FEF3C7; }
     
     .discount-mode-btn.active {
         background: #D97706;
@@ -1608,9 +1827,7 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
         margin-bottom: 4px;
     }
     
-    .discount-input-group .input-wrapper {
-        position: relative;
-    }
+    .discount-input-group .input-wrapper { position: relative; }
     
     .discount-input-group .input-wrapper .currency-prefix,
     .discount-input-group .input-wrapper .percent-suffix {
@@ -1624,13 +1841,8 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
         z-index: 1;
     }
     
-    .discount-input-group .input-wrapper .currency-prefix {
-        left: 12px;
-    }
-    
-    .discount-input-group .input-wrapper .percent-suffix {
-        right: 12px;
-    }
+    .discount-input-group .input-wrapper .currency-prefix { left: 12px; }
+    .discount-input-group .input-wrapper .percent-suffix { right: 12px; }
     
     .discount-input-group input {
         width: 100%;
@@ -1647,13 +1859,8 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
         transition: all 0.2s ease;
     }
     
-    .discount-input-group input.amount-mode {
-        padding-left: 38px;
-    }
-    
-    .discount-input-group input.percent-mode {
-        padding-right: 38px;
-    }
+    .discount-input-group input.amount-mode { padding-left: 38px; text-align: right; }
+    .discount-input-group input.percent-mode { padding-right: 38px; text-align: right; }
     
     .discount-input-group input:focus {
         border-color: #92400E;
@@ -1712,20 +1919,9 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
         border: 2px solid #E2E8F0;
     }
     
-    .discount-total-summary .summary-box.buying {
-        border-color: #DC2626;
-        background: #FEE2E2;
-    }
-    
-    .discount-total-summary .summary-box.discount {
-        border-color: #D97706;
-        background: #FEF3C7;
-    }
-    
-    .discount-total-summary .summary-box.final {
-        border-color: #059669;
-        background: #D1FAE5;
-    }
+    .discount-total-summary .summary-box.buying { border-color: #DC2626; background: #FEE2E2; }
+    .discount-total-summary .summary-box.discount { border-color: #D97706; background: #FEF3C7; }
+    .discount-total-summary .summary-box.final { border-color: #059669; background: #D1FAE5; }
     
     .discount-total-summary .summary-label {
         font-size: 0.6rem;
@@ -1886,13 +2082,10 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
             </div>
             
             <?php 
-                // ✅ V10.1: Discount inapunguza BUYING COST
                 $total_buying = $current_purchase['total_buying_cost'] ?? 0;
                 $final_buying = $current_purchase['final_total_buying_cost'] ?? $total_buying;
                 $total_sell = $current_purchase['total_selling_value'] ?? 0;
                 $discount_amt = $current_purchase['global_discount_amount'] ?? 0;
-                
-                // ✅ Profit = Selling - Final Buying (baada ya discount)
                 $profit = $total_sell - $final_buying;
             ?>
             <div class="purchase-info-grid-pp">
@@ -1918,7 +2111,6 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
                     </div>
                 </div>
                 
-                <!-- ✅ Buying cost kabla ya discount -->
                 <div class="purchase-info-item-pp" style="background:#FEE2E2;border:2px solid #DC2626;">
                     <div class="label-pp" style="color:#DC2626;">💰 Buying Cost (Before Disc)</div>
                     <div class="value-pp" style="color:#DC2626;">
@@ -1926,7 +2118,6 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
                     </div>
                 </div>
                 
-                <!-- ✅ Discount -->
                 <?php if ($discount_amt > 0): ?>
                 <div class="purchase-info-item-pp" style="background:#FEF3C7;border:2px solid #D97706;">
                     <div class="label-pp" style="color:#D97706;">🎁 Discount</div>
@@ -1936,7 +2127,6 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
                 </div>
                 <?php endif; ?>
                 
-                <!-- ✅ Final buying cost baada ya discount -->
                 <div class="purchase-info-item-pp" style="background:#FECACA;border:2px solid #991B1B;">
                     <div class="label-pp" style="color:#991B1B;">💰 Final Buying Cost</div>
                     <div class="value-pp" style="color:#991B1B;">
@@ -1944,7 +2134,6 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
                     </div>
                 </div>
                 
-                <!-- ✅ Selling value (haibadiliki) -->
                 <div class="purchase-info-item-pp" style="background:#E8F0FE;border:2px solid #0B5ED7;">
                     <div class="label-pp" style="color:#0B5ED7;">💰 Selling Value</div>
                     <div class="value-pp" style="color:#0B5ED7;">
@@ -1952,7 +2141,6 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
                     </div>
                 </div>
                 
-                <!-- ✅ Profit -->
                 <div class="purchase-info-item-pp" style="background:<?= $profit >= 0 ? '#D1FAE5' : '#FEE2E2' ?>;border:2px solid <?= $profit >= 0 ? '#059669' : '#DC2626' ?>;">
                     <div class="label-pp" style="color:<?= $profit >= 0 ? '#059669' : '#DC2626' ?>;">📈 Expected Profit</div>
                     <div class="value-pp" style="color:<?= $profit >= 0 ? '#059669' : '#DC2626' ?>;">
@@ -1961,7 +2149,6 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
                 </div>
             </div>
             
-            <!-- ✅ V10.1: DISCOUNT SECTION (kwa IN_PROGRESS tu) -->
             <?php if ($current_purchase['status'] === 'IN_PROGRESS'): ?>
             <div class="discount-section-pp">
                 <div class="discount-title">
@@ -2007,7 +2194,7 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
                                        class="money-input <?= $disc_type === 'percent' ? 'percent-mode' : 'amount-mode' ?>"
                                        value="<?= $disc_type === 'percent' ? number_format($disc_value, 2, '.', '') : number_format($disc_value, 0, '.', ',') ?>"
                                        placeholder="0" 
-                                       oninput="updateDiscountPreview()">
+                                       autocomplete="off">
                                 <span class="percent-suffix" id="discountSuffix" style="<?= $disc_type === 'amount' ? 'display:none;' : '' ?>">%</span>
                             </div>
                         </div>
@@ -2021,7 +2208,6 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
                         </div>
                     </div>
                     
-                    <!-- ✅ Summary - inaonyesha BUYING cost breakdown -->
                     <div class="discount-total-summary">
                         <div class="summary-box buying">
                             <div class="summary-label">Buying Cost (Before)</div>
@@ -2051,7 +2237,6 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
             </div>
             <?php endif; ?>
             
-            <!-- ACTION BAR -->
             <?php if ($current_purchase['status'] === 'IN_PROGRESS'): ?>
                 <div class="action-bar-pp">
                     <div class="action-info-pp">
@@ -2059,7 +2244,7 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
                         This purchase has <strong><?= count($purchase_items) ?></strong> item(s). Click to complete or cancel.
                     </div>
                     <div class="action-buttons-pp">
-                        <form method="POST" style="display:inline;" onsubmit="return confirm('Complete this purchase? Batches zote zitaundwa kwenye inventory na unit_cost itakuwa baada ya discount.');">
+                        <form method="POST" style="display:inline;" onsubmit="return confirm('Complete this purchase? Batches zote zitaundwa kwenye inventory. Reorder level ya mwisho itatumika kwa batches zote.');">
                             <input type="hidden" name="action" value="complete_purchase">
                             <input type="hidden" name="purchase_id" value="<?= $purchase_id ?>">
                             <button type="submit" class="btn-pp btn-complete-pp" <?= count($purchase_items) == 0 ? 'disabled' : '' ?>>
@@ -2074,12 +2259,14 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
                 </div>
             <?php endif; ?>
             
-            <!-- ADD MEDICINE FORM -->
             <?php if ($current_purchase['purchase_type'] === 'medicine' && $current_purchase['status'] === 'IN_PROGRESS'): ?>
                 <div class="card-pp" style="margin-top:12px;border-color:#059669;">
                     <div class="card-header-pp">
                         <h4 class="card-title-pp" style="font-size:0.85rem;">
                             <i class="fas fa-plus-circle green"></i> Add Medicine Batch
+                            <span style="font-size:0.65rem;color:#059669;font-weight:500;margin-left:6px;">
+                                (fields zina-auto-fill baada ya kuchagua dawa)
+                            </span>
                         </h4>
                     </div>
                     
@@ -2099,7 +2286,7 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
                                 <div class="batch-info-pp" id="medicineBatchInfo" style="display:none;">
                                     <i class="fas fa-info-circle"></i> 
                                     Dawa hii ina <strong id="existingBatchesCount">0</strong> batches tayari kwenye inventory. 
-                                    Unaongeza batch mpya.
+                                    Data zote zimejazwa kutoka batch ya mwisho.
                                 </div>
                             </div>
                             
@@ -2144,9 +2331,23 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
                             </div>
                             
                             <div>
-                                <label class="form-label-pp">Reorder Level</label>
+                                <label class="form-label-pp">
+                                    Reorder Level
+                                    <span id="reorderIcon" style="display:none;color:#D97706;">
+                                        <i class="fas fa-edit"></i>
+                                    </span>
+                                </label>
                                 <input type="text" name="reorder_level" id="purchaseReorderLevel" class="form-control-pp numeric-only" 
                                        value="10" inputmode="numeric" pattern="[0-9]*" autocomplete="off">
+                                <div class="reorder-info-note existing" id="reorderExistingNote">
+                                    <i class="fas fa-info-circle"></i> 
+                                    Reorder ya sasa ni <strong id="currentReorderVal">10</strong>. 
+                                    Ukibadilisha, <strong>batches zote</strong> zitabadilika.
+                                </div>
+                                <div class="reorder-info-note new" id="reorderNewNote">
+                                    <i class="fas fa-info-circle"></i> 
+                                    Weka reorder level kwa mara ya kwanza.
+                                </div>
                             </div>
                             
                             <div>
@@ -2170,12 +2371,12 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
                             </div>
                             
                             <div class="full-width">
-                                <label class="form-label-pp">Batch Number</label>
+                                <label class="form-label-pp">Batch Number (auto-generated)</label>
                                 <div class="batch-input-group-pp">
                                     <input type="text" name="batch_number" id="purchaseBatchInput" class="form-control-pp" 
                                            value="<?= 'BATCH-' . date('Ymd') . '-' . strtoupper(substr(uniqid(), -6)) ?>">
                                     <button type="button" class="btn-pp btn-generate-pp" onclick="generateBatch('med')">
-                                        <i class="fas fa-sync-alt"></i> Generate
+                                        <i class="fas fa-sync-alt"></i> Regenerate
                                     </button>
                                 </div>
                             </div>
@@ -2193,7 +2394,7 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
                             <button type="submit" class="btn-pp btn-save-pp">
                                 <i class="fas fa-plus-circle"></i> Add Medicine Batch
                             </button>
-                            <button type="reset" class="btn-pp btn-cancel-pp">
+                            <button type="reset" class="btn-pp btn-cancel-pp" onclick="resetMedicineForm()">
                                 <i class="fas fa-times"></i> Clear
                             </button>
                         </div>
@@ -2201,12 +2402,14 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
                 </div>
             <?php endif; ?>
             
-            <!-- ADD EQUIPMENT FORM -->
             <?php if ($current_purchase['purchase_type'] === 'equipment' && $current_purchase['status'] === 'IN_PROGRESS'): ?>
                 <div class="card-pp" style="margin-top:12px;border-color:#7C3AED;">
                     <div class="card-header-pp">
                         <h4 class="card-title-pp" style="font-size:0.85rem;">
                             <i class="fas fa-plus-circle purple"></i> Add Equipment Batch
+                            <span style="font-size:0.65rem;color:#7C3AED;font-weight:500;margin-left:6px;">
+                                (fields zina-auto-fill baada ya kuchagua equipment)
+                            </span>
                         </h4>
                     </div>
                     
@@ -2222,6 +2425,11 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
                                            placeholder="Type equipment name..." required autocomplete="off">
                                     <input type="hidden" name="equipment_id" id="purchaseEquipmentId" value="">
                                     <div class="autocomplete-list-pp" id="purchaseEquipmentAutocomplete"></div>
+                                </div>
+                                <div class="batch-info-pp" id="equipmentBatchInfo" style="display:none;">
+                                    <i class="fas fa-info-circle"></i> 
+                                    Equipment hii ina <strong id="existingEquipBatchesCount">0</strong> batches tayari. 
+                                    Data zote zimejazwa kutoka batch ya mwisho.
                                 </div>
                             </div>
                             
@@ -2274,9 +2482,23 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
                             </div>
                             
                             <div>
-                                <label class="form-label-pp">Reorder Level</label>
+                                <label class="form-label-pp">
+                                    Reorder Level
+                                    <span id="equipReorderIcon" style="display:none;color:#D97706;">
+                                        <i class="fas fa-edit"></i>
+                                    </span>
+                                </label>
                                 <input type="text" name="reorder_level" id="purchaseEquipReorderLevel" class="form-control-pp numeric-only" 
                                        value="5" inputmode="numeric" pattern="[0-9]*" autocomplete="off">
+                                <div class="reorder-info-note existing" id="equipReorderExistingNote">
+                                    <i class="fas fa-info-circle"></i> 
+                                    Reorder ya sasa ni <strong id="currentEquipReorderVal">5</strong>. 
+                                    Ukibadilisha, <strong>batches zote</strong> zitabadilika.
+                                </div>
+                                <div class="reorder-info-note new" id="equipReorderNewNote">
+                                    <i class="fas fa-info-circle"></i> 
+                                    Weka reorder level kwa mara ya kwanza.
+                                </div>
                             </div>
                             
                             <div>
@@ -2300,12 +2522,12 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
                             </div>
                             
                             <div class="full-width">
-                                <label class="form-label-pp">Batch Number</label>
+                                <label class="form-label-pp">Batch Number (auto-generated)</label>
                                 <div class="batch-input-group-pp">
                                     <input type="text" name="batch_number" id="purchaseEquipBatchInput" class="form-control-pp" 
                                            value="<?= 'EQP-' . date('Ymd') . '-' . strtoupper(substr(uniqid(), -6)) ?>">
                                     <button type="button" class="btn-pp btn-generate-pp" onclick="generateBatch('equip')">
-                                        <i class="fas fa-sync-alt"></i> Generate
+                                        <i class="fas fa-sync-alt"></i> Regenerate
                                     </button>
                                 </div>
                             </div>
@@ -2320,10 +2542,10 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
                         </div>
                         
                         <div class="form-actions-pp">
-                            <button type="submit" class="btn-pp btn-save-pp" style="background:#7C3AED;">
+                            <button type="submit" class="btn-pp btn-save-pp purple" style="background:#7C3AED;">
                                 <i class="fas fa-plus-circle"></i> Add Equipment Batch
                             </button>
-                            <button type="reset" class="btn-pp btn-cancel-pp">
+                            <button type="reset" class="btn-pp btn-cancel-pp" onclick="resetEquipmentForm()">
                                 <i class="fas fa-times"></i> Clear
                             </button>
                         </div>
@@ -2339,7 +2561,7 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
                         <span class="result-count-pp">(<strong><?= count($purchase_items) ?></strong> items)</span>
                     </h4>
                 </div>
-                
+
                 <?php if (count($purchase_items) > 0): ?>
                     <div class="table-wrapper-pp">
                         <table class="data-table-pp">
@@ -2354,6 +2576,7 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
                                     <th>Buy Total</th>
                                     <th>Sell Price</th>
                                     <th>Sell Total</th>
+                                    <th style="text-align:center;">Reorder</th>
                                     <th>Batch #</th>
                                     <th>Expiry</th>
                                     <th>Added By</th>
@@ -2382,6 +2605,11 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
                                         <td style="color:#DC2626;font-weight:600;">TSh <?= number_format($item['total_buying_cost'] ?? 0) ?></td>
                                         <td style="color:#059669;font-weight:600;">TSh <?= number_format($item['selling_price'] ?? 0) ?></td>
                                         <td style="color:#059669;font-weight:600;">TSh <?= number_format($item['total_selling_value'] ?? 0) ?></td>
+                                        <td style="text-align:center;">
+                                            <span style="font-size:0.7rem;background:#FEF3C7;color:#D97706;padding:2px 8px;border-radius:6px;font-weight:700;">
+                                                <?= (int)($item['item_reorder_level'] ?? 0) ?>
+                                            </span>
+                                        </td>
                                         <td>
                                             <span style="font-size:0.65rem;background:#FEF3C7;color:#D97706;padding:2px 8px;border-radius:6px;font-weight:600;">
                                                 <?= htmlspecialchars($item['item_batch_number'] ?? 'N/A') ?>
@@ -2424,998 +2652,672 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
                 <?php endif; ?>
             </div>
         </div>
-        
-    <?php else: ?>
-        
-        <div class="card-pp">
-            <div class="card-header-pp">
-                <h3 class="card-title-pp">
-                    <i class="fas fa-spinner blue fa-spin"></i> In Progress Purchases
-                    <span class="result-count-pp">(<strong><?= count($in_progress_purchases) ?></strong>)</span>
-                </h3>
-                <div style="display:flex;gap:8px;flex-wrap:wrap;">
-                    <form method="POST" style="display:inline;">
-                        <input type="hidden" name="action" value="create_purchase">
-                        <input type="hidden" name="purchase_type" value="medicine">
-                        <input type="hidden" name="force_new" value="1">
-                        <button type="submit" class="btn-pp btn-add-purchase-pp" style="padding:6px 16px;font-size:0.75rem;">
-                            <i class="fas fa-plus-circle"></i> New Medicine
-                        </button>
-                    </form>
-                    
-                    <form method="POST" style="display:inline;">
-                        <input type="hidden" name="action" value="create_purchase">
-                        <input type="hidden" name="purchase_type" value="equipment">
-                        <input type="hidden" name="force_new" value="1">
-                        <button type="submit" class="btn-pp btn-add-purchase-pp" style="padding:6px 16px;font-size:0.75rem;background:#7C3AED;">
-                            <i class="fas fa-plus-circle"></i> New Equipment
-                        </button>
-                    </form>
-                </div>
-            </div>
-            
-            <?php if (count($in_progress_purchases) > 0): ?>
-                <div class="grid-3-pp">
-                    <?php foreach ($in_progress_purchases as $purchase): ?>
-                        <div class="purchase-card-pp" style="border-color:#D97706;">
-                            <div style="display:flex;justify-content:space-between;align-items:start;flex-wrap:wrap;gap:4px;">
-                                <div>
-                                    <div class="invoice-number-pp" style="color:#D97706;">
-                                        <i class="fas fa-file-invoice"></i> <?= htmlspecialchars($purchase['invoice_number']) ?>
-                                    </div>
-                                    <div class="meta-text-pp" style="margin-top:4px;">
-                                        <i class="fas fa-user"></i> <?= htmlspecialchars($purchase['creator_name'] ?? 'Unknown') ?>
-                                        <?php if ($purchase['created_by'] == $user_id): ?>
-                                            <span style="color:#059669;font-weight:600;"> (You)</span>
-                                        <?php endif; ?>
-                                    </div>
-                                    <div class="meta-text-pp">
-                                        <i class="fas fa-clock"></i> <?= date('d/m/Y H:i', strtotime($purchase['created_at'])) ?>
-                                    </div>
-                                    <?php if (($purchase['global_discount_amount'] ?? 0) > 0): ?>
-                                        <div class="meta-text-pp" style="color:#D97706;font-weight:600;margin-top:2px;">
-                                            <i class="fas fa-percent"></i> Discount: TSh <?= number_format($purchase['global_discount_amount']) ?>
-                                        </div>
-                                    <?php endif; ?>
-                                </div>
-                                <span class="status-badge-pp in-progress">
-                                    <i class="fas fa-spinner fa-spin"></i> IN PROGRESS
-                                </span>
-                            </div>
-                            <div style="display:flex;justify-content:space-between;align-items:center;margin-top:10px;flex-wrap:wrap;gap:4px;">
-                                <div class="meta-text-pp">
-                                    <i class="fas fa-boxes"></i> <?= number_format($purchase['total_items']) ?> items
-                                </div>
-                                <div style="display:flex;gap:4px;">
-                                    <?php if ($purchase['created_by'] != $user_id): ?>
-                                        <form method="POST" style="display:inline;">
-                                            <input type="hidden" name="action" value="join_purchase">
-                                            <input type="hidden" name="purchase_id" value="<?= $purchase['id'] ?>">
-                                            <input type="hidden" name="purchase_type" value="<?= $purchase['purchase_type'] ?>">
-                                            <button type="submit" class="btn-pp btn-add-purchase-pp" style="padding:6px 16px;font-size:0.75rem;">
-                                                <i class="fas fa-sign-in-alt"></i> Join
-                                            </button>
-                                        </form>
-                                    <?php else: ?>
-                                        <a href="purchases.php?id=<?= $purchase['id'] ?>&type=<?= $purchase['purchase_type'] ?>" class="btn-pp btn-add-purchase-pp" style="padding:6px 16px;font-size:0.75rem;">
-                                            <i class="fas fa-arrow-right"></i> Continue
-                                        </a>
-                                    <?php endif; ?>
-                                </div>
-                            </div>
-                        </div>
-                    <?php endforeach; ?>
-                </div>
-            <?php else: ?>
-                <div class="empty-state-pp">
-                    <i class="fas fa-inbox"></i>
-                    <p>No purchases in progress</p>
-                    <p class="sub">Click "New Medicine" or "New Equipment" to start one.</p>
-                </div>
-            <?php endif; ?>
-        </div>
-        
-        <div class="card-pp">
-            <div class="card-header-pp">
-                <h3 class="card-title-pp">
-                    <i class="fas fa-check-circle green"></i> Completed Purchases
-                    <span class="result-count-pp">(<strong><?= count($completed_purchases) ?></strong>)</span>
-                </h3>
-            </div>
-            
-            <?php if (count($completed_purchases) > 0): ?>
-                <div class="grid-3-pp">
-                    <?php foreach ($completed_purchases as $purchase): 
-                        $purchase_discount = $purchase['global_discount_amount'] ?? 0;
-                        $purchase_final_buying = $purchase['final_total_buying_cost'] ?? $purchase['total_buying_cost'] ?? 0;
-                        $purchase_selling = $purchase['total_selling_value'] ?? 0;
-                        $purchase_profit = $purchase_selling - $purchase_final_buying;
-                    ?>
-                        <div class="purchase-card-pp" style="border-color:#D1FAE5;">
-                            <div style="display:flex;justify-content:space-between;align-items:start;flex-wrap:wrap;gap:4px;">
-                                <div>
-                                    <div class="invoice-number-pp" style="color:#059669;">
-                                        <i class="fas fa-file-invoice"></i> <?= htmlspecialchars($purchase['invoice_number']) ?>
-                                    </div>
-                                    <div class="meta-text-pp">
-                                        <i class="fas fa-user"></i> <?= htmlspecialchars($purchase['creator_name'] ?? 'Unknown') ?>
-                                    </div>
-                                    <div class="meta-text-pp">
-                                        <i class="fas fa-check-circle"></i> <?= date('d/m/Y H:i', strtotime($purchase['completed_at'] ?? $purchase['created_at'])) ?>
-                                    </div>
-                                    <?php if ($purchase_discount > 0): ?>
-                                        <div class="meta-text-pp" style="color:#D97706;font-weight:600;margin-top:2px;">
-                                            <i class="fas fa-percent"></i> Discount: -TSh <?= number_format($purchase_discount) ?>
-                                        </div>
-                                    <?php endif; ?>
-                                </div>
-                                <span class="status-badge-pp completed">
-                                    <i class="fas fa-check-circle"></i> COMPLETED
-                                </span>
-                            </div>
-                            <div style="display:flex;justify-content:space-between;align-items:center;margin-top:10px;">
-                                <div class="meta-text-pp">
-                                    <i class="fas fa-boxes"></i> <?= number_format($purchase['total_items']) ?> items
-                                    <span style="margin-left:6px;font-weight:600;color:#059669;">
-                                        Profit: TSh <?= number_format($purchase_profit) ?>
-                                    </span>
-                                </div>
-                                <a href="purchases.php?id=<?= $purchase['id'] ?>&type=<?= $purchase['purchase_type'] ?>" class="btn-pp" style="padding:4px 12px;font-size:0.7rem;background:#7C3AED;color:white;">
-                                    <i class="fas fa-eye"></i> View
-                                </a>
-                            </div>
-                        </div>
-                    <?php endforeach; ?>
-                </div>
-            <?php else: ?>
-                <div class="empty-state-pp">
-                    <i class="fas fa-history"></i>
-                    <p>No completed purchases yet</p>
-                </div>
-            <?php endif; ?>
-        </div>
-        
-        <?php if (count($cancelled_purchases) > 0): ?>
-        <div class="card-pp">
-            <div class="card-header-pp">
-                <h3 class="card-title-pp">
-                    <i class="fas fa-ban" style="color:#DC2626;"></i> Cancelled Purchases
-                    <span class="result-count-pp">(<strong><?= count($cancelled_purchases) ?></strong>)</span>
-                </h3>
-            </div>
-            
-            <div class="grid-3-pp">
-                <?php foreach ($cancelled_purchases as $purchase): ?>
-                    <div class="purchase-card-pp" style="border-color:#FEE2E2;opacity:0.85;">
-                        <div style="display:flex;justify-content:space-between;align-items:start;flex-wrap:wrap;gap:4px;">
-                            <div>
-                                <div class="invoice-number-pp" style="color:#DC2626;text-decoration:line-through;">
-                                    <i class="fas fa-file-invoice"></i> <?= htmlspecialchars($purchase['invoice_number']) ?>
-                                </div>
-                                <div class="meta-text-pp">
-                                    <i class="fas fa-user"></i> <?= htmlspecialchars($purchase['creator_name'] ?? 'Unknown') ?>
-                                </div>
-                                <?php if (!empty($purchase['cancelled_reason'])): ?>
-                                    <div class="meta-text-pp" style="color:#DC2626;margin-top:4px;">
-                                        <i class="fas fa-info-circle"></i> <?= htmlspecialchars($purchase['cancelled_reason']) ?>
-                                    </div>
-                                <?php endif; ?>
-                            </div>
-                            <span class="status-badge-pp cancelled">
-                                <i class="fas fa-ban"></i> CANCELLED
-                            </span>
-                        </div>
-                    </div>
-                <?php endforeach; ?>
-            </div>
-        </div>
-        <?php endif; ?>
-        
     <?php endif; ?>
-
-    <footer class="footer-pp">
-        <p>
-            <span class="footer-brand-pp">Braick Dispensary</span> Management System
-            <span style="color:#CBD5E1;margin:0 8px;">|</span>
-            Pharmacy Purchases V10.1 (Discount on Buying Cost)
-            <span style="color:#CBD5E1;margin:0 8px;">|</span>
-            <span id="footerTime"><?= date('H:i:s') ?></span>
-            <span style="color:#CBD5E1;margin:0 8px;">|</span>
-            &copy; <?= date('Y') ?>
-        </p>
-    </footer>
 
 </main>
 
 <!-- CANCEL MODAL -->
-<?php if ($purchase_id && $current_purchase && $can_cancel): ?>
 <div class="modal-overlay-pp" id="cancelModal">
     <div class="modal-content-pp">
         <div class="modal-header-pp">
-            <div class="modal-title-pp">
-                <i class="fas fa-exclamation-triangle"></i> Cancel Purchase
-            </div>
+            <h3 class="modal-title-pp"><i class="fas fa-exclamation-triangle"></i> Cancel Purchase?</h3>
             <button class="modal-close-pp" onclick="closeCancelModal()">&times;</button>
         </div>
-        
-        <div class="cancel-warning-icon-pp">
-            <i class="fas fa-exclamation-circle"></i>
-        </div>
-        
-        <p style="text-align:center;color:var(--pp-text-primary);font-weight:500;margin-bottom:8px;">
+        <div class="cancel-warning-icon-pp"><i class="fas fa-exclamation-triangle"></i></div>
+        <p style="text-align:center;font-size:0.9rem;margin-bottom:16px;color:var(--pp-text-primary);">
             Are you sure you want to cancel this purchase?
+            <br><span style="color:#DC2626;font-weight:600;">This action cannot be undone.</span>
         </p>
-        <p style="text-align:center;color:var(--pp-text-secondary);font-size:0.85rem;margin-bottom:16px;">
-            <strong><?= htmlspecialchars($current_purchase['invoice_number']) ?></strong>
-        </p>
-        
-        <div style="background:#FEE2E2;border:2px solid #DC2626;border-radius:8px;padding:10px 14px;margin-bottom:14px;font-size:0.8rem;color:#991B1B;">
-            <i class="fas fa-exclamation-triangle"></i> 
-            <strong>WARNING:</strong> All items will be permanently deleted. Inventory will NOT be affected.
-        </div>
-        
-        <form method="POST" id="cancelForm">
+        <form method="POST" id="cancelPurchaseForm">
             <input type="hidden" name="action" value="cancel_purchase">
             <input type="hidden" name="purchase_id" value="<?= $purchase_id ?>">
-            
             <div class="cancel-reason-group-pp">
-                <label>Reason for Cancellation <span style="color:#DC2626;">*</span></label>
-                <select id="cancelReasonSelect" onchange="toggleOtherReason()" required>
-                    <option value="">-- Select Reason --</option>
-                    <option value="Added wrong item">Added wrong item</option>
-                    <option value="Added wrong quantity">Added wrong quantity</option>
-                    <option value="Added wrong price">Added wrong price</option>
-                    <option value="Wrong medicine selected">Wrong medicine selected</option>
-                    <option value="Changed my mind">Changed my mind</option>
-                    <option value="Other">Other - Please specify below</option>
-                </select>
+                <label>Cancel Reason <span style="color:var(--pp-text-muted);font-weight:400;">(Optional)</span></label>
+                <textarea name="cancel_reason_final" rows="3" placeholder="Why are you cancelling this purchase?"></textarea>
             </div>
-            
-            <div class="cancel-reason-group-pp" id="otherReasonGroup" style="display:none;">
-                <label>Please Explain <span style="color:#DC2626;">*</span></label>
-                <textarea name="cancel_reason" id="cancelReasonText" rows="3" maxlength="500"></textarea>
-            </div>
-            
-            <input type="hidden" name="cancel_reason_final" id="cancelReasonFinal">
-            
             <div class="modal-actions-pp">
-                <button type="submit" class="btn-confirm-cancel-pp" id="confirmCancelBtn">
-                    <i class="fas fa-ban"></i> Yes, Cancel Purchase
-                </button>
                 <button type="button" class="btn-close-modal-pp" onclick="closeCancelModal()">
-                    <i class="fas fa-times"></i> No, Go Back
+                    <i class="fas fa-times"></i> No, Keep It
+                </button>
+                <button type="submit" class="btn-confirm-cancel-pp">
+                    <i class="fas fa-check"></i> Yes, Cancel Purchase
                 </button>
             </div>
         </form>
     </div>
 </div>
-<?php endif; ?>
-
-<!-- PDF MODAL -->
-<div class="modal-overlay-pp" id="pdfModal">
-    <div class="modal-content-pp modal-pdf">
-        <div class="modal-header-pp">
-            <div class="modal-title-pp" style="color:#0B5ED7;">
-                <i class="fas fa-file-pdf" style="color:#DC2626;"></i> Purchase Invoice
-            </div>
-            <button class="modal-close-pp" onclick="closePDF()">&times;</button>
-        </div>
-        
-        <div id="pdfInvoiceContent" style="background:white;padding:10px;max-height:70vh;overflow-y:auto;">
-            <div style="text-align:center;padding:30px;color:#64748B;">
-                <i class="fas fa-spinner fa-spin" style="font-size:2rem;"></i>
-                <p>Loading invoice...</p>
-            </div>
-        </div>
-        
-        <div class="modal-actions-pp">
-            <button class="btn-pp btn-print-invoice-pp" onclick="printPDFInvoice()">
-                <i class="fas fa-print"></i> Print Invoice
-            </button>
-            <button class="btn-pp btn-close-modal-pdf-pp" onclick="closePDF()">
-                <i class="fas fa-times"></i> Close
-            </button>
-        </div>
-    </div>
-</div>
 
 <script>
-    // ✅ V10.1: DISCOUNT STATE - inapunguza BUYING COST
-    var subtotalBuying = <?= isset($subtotal_buying) ? (float)$subtotal_buying : 0 ?>;
-    var currentDiscountType = '<?= isset($disc_type) ? $disc_type : 'amount' ?>';
+    // ================================================================
+    // ✅ V14: MONEY FORMAT AUTO (1,000,000)
+    // ================================================================
     
+    function formatMoneyInput(value, allowDecimal) {
+        if (allowDecimal === undefined) allowDecimal = true;
+        
+        let clean = String(value).replace(/[^\d.]/g, '');
+        
+        if (!allowDecimal) {
+            clean = clean.replace(/\./g, '');
+        } else {
+            const parts = clean.split('.');
+            if (parts.length > 2) {
+                clean = parts[0] + '.' + parts.slice(1).join('');
+            }
+        }
+        
+        const parts = clean.split('.');
+        let intPart = parts[0];
+        let decPart = parts.length > 1 ? parts[1].substring(0, 2) : null;
+        
+        if (intPart) {
+            intPart = intPart.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+        }
+        
+        if (decPart !== null) {
+            return intPart + '.' + decPart;
+        }
+        return intPart;
+    }
+    
+    function stripMoneyFormat(value) {
+        return String(value).replace(/,/g, '');
+    }
+    
+    function applyMoneyFormatToInput(input) {
+        if (input.dataset.moneyFormatted === '1') return;
+        input.dataset.moneyFormatted = '1';
+        
+        if (input.id === 'discountValueInput') {
+            const mode = document.getElementById('discountTypeInput')?.value || 'amount';
+            if (mode === 'percent') return;
+        }
+        
+        if (input.value && input.value !== '0' && input.value !== '0.00') {
+            input.value = formatMoneyInput(input.value);
+        }
+        
+        input.addEventListener('input', function() {
+            if (this.id === 'discountValueInput') {
+                const mode = document.getElementById('discountTypeInput')?.value || 'amount';
+                if (mode === 'percent') {
+                    if (typeof updateDiscountPreview === 'function') updateDiscountPreview();
+                    return;
+                }
+            }
+            
+            const cursorPos = this.selectionStart;
+            const oldLength = this.value.length;
+            
+            this.value = formatMoneyInput(this.value);
+            
+            const newLength = this.value.length;
+            const diff = newLength - oldLength;
+            const newPos = Math.max(0, cursorPos + diff);
+            this.setSelectionRange(newPos, newPos);
+            
+            if (typeof updateDiscountPreview === 'function') updateDiscountPreview();
+        });
+        
+        input.addEventListener('blur', function() {
+            if (this.value === '' || this.value === '.') {
+                this.value = '0';
+                return;
+            }
+            if (this.value.startsWith('.')) {
+                this.value = '0' + this.value;
+            }
+        });
+    }
+    
+    function initMoneyFormatting() {
+        document.querySelectorAll('input.money-input').forEach(function(input) {
+            if (input.type === 'number') {
+                input.type = 'text';
+                input.inputMode = 'decimal';
+            }
+            applyMoneyFormatToInput(input);
+        });
+    }
+    
+    function hookAllForms() {
+        document.querySelectorAll('form').forEach(function(form) {
+            if (form.dataset.moneyHooked === '1') return;
+            form.dataset.moneyHooked = '1';
+            
+            form.addEventListener('submit', function() {
+                form.querySelectorAll('input.money-input').forEach(function(input) {
+                    if (input.id === 'discountValueInput') {
+                        const mode = document.getElementById('discountTypeInput')?.value || 'amount';
+                        if (mode === 'percent') return;
+                    }
+                    if (input.value) {
+                        input.value = stripMoneyFormat(input.value);
+                    }
+                });
+            });
+        });
+    }
+    
+    function observeNewInputs() {
+        const observer = new MutationObserver(function(mutations) {
+            let needsInit = false;
+            mutations.forEach(function(m) {
+                m.addedNodes.forEach(function(node) {
+                    if (node.nodeType === 1) {
+                        if (node.matches && node.matches('input.money-input')) needsInit = true;
+                        if (node.querySelectorAll && node.querySelectorAll('input.money-input').length > 0) needsInit = true;
+                    }
+                });
+            });
+            if (needsInit) { initMoneyFormatting(); hookAllForms(); }
+        });
+        observer.observe(document.body, { childList: true, subtree: true });
+    }
+    
+    // ================================================================
+    // ✅ V13: JSON DATA
+    // ================================================================
+    const MED_REORDER_MAP = <?= json_encode($med_reorder_map, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) ?>;
+    const EQUIP_REORDER_MAP = <?= json_encode($equip_reorder_map, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) ?>;
+    const ALL_MEDICINES = <?= json_encode(array_map(function($m) {
+        return [
+            'name' => $m['medication_name'], 'category' => $m['category'], 'unit' => $m['unit'],
+            'selling_price' => (float)$m['selling_price'], 'buying_price' => (float)$m['buying_price'],
+            'supplier' => $m['supplier'], 'batch_count' => (int)$m['batch_count'],
+            'total_quantity' => (int)$m['total_quantity'], 'reorder_level' => (int)$m['reorder_level']
+        ];
+    }, $all_medicines), JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) ?>;
+    const ALL_EQUIPMENT = <?= json_encode(array_map(function($e) {
+        return [
+            'name' => $e['equipment_name'], 'category' => $e['category'], 'unit' => $e['unit'],
+            'selling_price' => (float)$e['selling_price'], 'buying_price' => (float)$e['buying_price'],
+            'supplier' => $e['supplier'], 'batch_count' => (int)$e['batch_count'],
+            'total_quantity' => (int)$e['total_quantity'], 'reorder_level' => (int)$e['reorder_level']
+        ];
+    }, $all_equipment), JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) ?>;
+
+    // ================================================================
+    // ✅ V13: Update reorder info
+    // ================================================================
+    function updateReorderInfo(type, itemName) {
+        const map = (type === 'medicine') ? MED_REORDER_MAP : EQUIP_REORDER_MAP;
+        const inputId = (type === 'medicine') ? 'purchaseReorderLevel' : 'purchaseEquipReorderLevel';
+        const existingNoteId = (type === 'medicine') ? 'reorderExistingNote' : 'equipReorderExistingNote';
+        const newNoteId = (type === 'medicine') ? 'reorderNewNote' : 'equipReorderNewNote';
+        const iconId = (type === 'medicine') ? 'reorderIcon' : 'equipReorderIcon';
+        const currentValId = (type === 'medicine') ? 'currentReorderVal' : 'currentEquipReorderVal';
+        const batchInfoId = (type === 'medicine') ? 'medicineBatchInfo' : 'equipmentBatchInfo';
+        const batchCountId = (type === 'medicine') ? 'existingBatchesCount' : 'existingEquipBatchesCount';
+        
+        const input = document.getElementById(inputId);
+        const existingNote = document.getElementById(existingNoteId);
+        const newNote = document.getElementById(newNoteId);
+        const icon = document.getElementById(iconId);
+        const currentValEl = document.getElementById(currentValId);
+        const batchInfo = document.getElementById(batchInfoId);
+        const batchCountEl = document.getElementById(batchCountId);
+        
+        if (!input) return;
+        
+        const key = (itemName || '').toLowerCase().trim();
+        const existing = map[key];
+        
+        if (existing && existing.reorder_level > 0) {
+            input.value = existing.reorder_level;
+            input.readOnly = false;
+            input.classList.remove('locked');
+            input.classList.add('editable-reorder');
+            if (existingNote) existingNote.classList.add('show');
+            if (newNote) newNote.classList.remove('show');
+            if (icon) icon.style.display = 'inline';
+            if (currentValEl) currentValEl.textContent = existing.reorder_level;
+            if (batchInfo && batchCountEl) {
+                batchCountEl.textContent = existing.batch_count;
+                batchInfo.style.display = 'block';
+                batchInfo.classList.add('existing');
+            }
+        } else {
+            input.readOnly = false;
+            input.classList.remove('locked', 'editable-reorder');
+            input.value = (type === 'medicine') ? 10 : 5;
+            if (existingNote) existingNote.classList.remove('show');
+            if (newNote) newNote.classList.add('show');
+            if (icon) icon.style.display = 'none';
+            if (batchInfo) batchInfo.style.display = 'none';
+        }
+    }
+
+    // ================================================================
+    // MEDICINE AUTOCOMPLETE
+    // ================================================================
+    const medNameInput = document.getElementById('purchaseMedicineName');
+    const medAutocomplete = document.getElementById('purchaseMedicineAutocomplete');
+    
+    if (medNameInput && medAutocomplete) {
+        medNameInput.addEventListener('input', function() {
+            const q = this.value.toLowerCase().trim();
+            updateReorderInfo('medicine', this.value);
+            if (q.length < 1) { medAutocomplete.classList.remove('show'); return; }
+            const matches = ALL_MEDICINES.filter(m => m.name.toLowerCase().includes(q)).slice(0, 10);
+            if (matches.length === 0) { medAutocomplete.classList.remove('show'); return; }
+            medAutocomplete.innerHTML = matches.map(m => `
+                <div class="autocomplete-item-pp" onclick="selectMedicine('${m.name.replace(/'/g, "\\'")}')">
+                    <strong>${m.name}</strong>
+                    ${m.batch_count > 0 ? `<span class="existing-badge-pp"><i class="fas fa-layer-group"></i> ${m.batch_count} batch${m.batch_count > 1 ? 'es' : ''}</span>` : ''}
+                    <span class="item-detail-pp">
+                        ${m.category || 'N/A'} · ${m.batch_count > 0 
+                            ? `Buy: TSh ${Math.round(m.buying_price).toLocaleString()} · Sell: TSh ${Math.round(m.selling_price).toLocaleString()}`
+                            : 'New item'}
+                    </span>
+                </div>
+            `).join('');
+            medAutocomplete.classList.add('show');
+        });
+        medNameInput.addEventListener('blur', function() {
+            setTimeout(() => medAutocomplete.classList.remove('show'), 200);
+        });
+    }
+    
+    function selectMedicine(name) {
+        if (medNameInput) {
+            medNameInput.value = name;
+            medNameInput.dispatchEvent(new Event('input'));
+        }
+        if (medAutocomplete) medAutocomplete.classList.remove('show');
+        
+        const info = MED_REORDER_MAP[name.toLowerCase().trim()];
+        if (!info) return;
+        
+        if (info.category) {
+            const catSel = document.getElementById('purchaseCategorySelect');
+            if (catSel) {
+                const opt = Array.from(catSel.options).find(o => o.value === info.category);
+                if (opt) { catSel.value = info.category; }
+                else {
+                    const newOpt = new Option(info.category, info.category, true, true);
+                    catSel.add(newOpt);
+                    catSel.value = info.category;
+                }
+                catSel.classList.add('auto-filled');
+            }
+        }
+        if (info.unit) {
+            const unitSel = document.getElementById('purchaseUnit');
+            if (unitSel) {
+                const opt = Array.from(unitSel.options).find(o => o.value === info.unit);
+                if (opt) { unitSel.value = info.unit; }
+                else {
+                    const newOpt = new Option(info.unit, info.unit, true, true);
+                    unitSel.add(newOpt);
+                    unitSel.value = info.unit;
+                }
+                unitSel.classList.add('auto-filled');
+            }
+        }
+        if (info.buying_price > 0) {
+            const bp = document.getElementById('purchaseBuyingPrice');
+            if (bp) { bp.value = formatMoneyInput(Math.round(info.buying_price)); bp.classList.add('auto-filled'); }
+        }
+        if (info.selling_price > 0) {
+            const sp = document.getElementById('purchaseUnitPrice');
+            if (sp) { sp.value = formatMoneyInput(Math.round(info.selling_price)); sp.classList.add('auto-filled'); }
+        }
+        if (info.supplier) {
+            const sup = document.getElementById('purchaseSupplier');
+            if (sup) { sup.value = info.supplier; sup.classList.add('auto-filled'); }
+        }
+        if (info.reorder_level > 0) {
+            const rl = document.getElementById('purchaseReorderLevel');
+            if (rl) rl.value = info.reorder_level;
+        }
+        
+        generateBatch('med');
+        
+        const qtyInput = document.getElementById('purchaseQuantity');
+        if (qtyInput) qtyInput.focus();
+    }
+
+    // ================================================================
+    // EQUIPMENT AUTOCOMPLETE
+    // ================================================================
+    const equipNameInput = document.getElementById('purchaseEquipmentName');
+    const equipAutocomplete = document.getElementById('purchaseEquipmentAutocomplete');
+    
+    if (equipNameInput && equipAutocomplete) {
+        equipNameInput.addEventListener('input', function() {
+            const q = this.value.toLowerCase().trim();
+            updateReorderInfo('equipment', this.value);
+            if (q.length < 1) { equipAutocomplete.classList.remove('show'); return; }
+            const matches = ALL_EQUIPMENT.filter(e => e.name.toLowerCase().includes(q)).slice(0, 10);
+            if (matches.length === 0) { equipAutocomplete.classList.remove('show'); return; }
+            equipAutocomplete.innerHTML = matches.map(e => `
+                <div class="autocomplete-item-pp" onclick="selectEquipment('${e.name.replace(/'/g, "\\'")}')">
+                    <strong>${e.name}</strong>
+                    ${e.batch_count > 0 ? `<span class="existing-badge-pp"><i class="fas fa-layer-group"></i> ${e.batch_count} batch${e.batch_count > 1 ? 'es' : ''}</span>` : ''}
+                    <span class="item-detail-pp">
+                        ${e.category || 'N/A'} · ${e.batch_count > 0 
+                            ? `Buy: TSh ${Math.round(e.buying_price).toLocaleString()} · Sell: TSh ${Math.round(e.selling_price).toLocaleString()}`
+                            : 'New item'}
+                    </span>
+                </div>
+            `).join('');
+            equipAutocomplete.classList.add('show');
+        });
+        equipNameInput.addEventListener('blur', function() {
+            setTimeout(() => equipAutocomplete.classList.remove('show'), 200);
+        });
+    }
+    
+    function selectEquipment(name) {
+        if (equipNameInput) {
+            equipNameInput.value = name;
+            equipNameInput.dispatchEvent(new Event('input'));
+        }
+        if (equipAutocomplete) equipAutocomplete.classList.remove('show');
+        
+        const info = EQUIP_REORDER_MAP[name.toLowerCase().trim()];
+        if (!info) return;
+        
+        if (info.category) {
+            const catSel = document.getElementById('purchaseEquipCategorySelect');
+            if (catSel) {
+                const opt = Array.from(catSel.options).find(o => o.value === info.category);
+                if (opt) { catSel.value = info.category; }
+                else {
+                    const newOpt = new Option(info.category, info.category, true, true);
+                    catSel.add(newOpt);
+                    catSel.value = info.category;
+                }
+                catSel.classList.add('auto-filled');
+            }
+        }
+        if (info.unit) {
+            const unitSel = document.getElementById('purchaseEquipUnit');
+            if (unitSel) {
+                const opt = Array.from(unitSel.options).find(o => o.value === info.unit);
+                if (opt) { unitSel.value = info.unit; }
+                else {
+                    const newOpt = new Option(info.unit, info.unit, true, true);
+                    unitSel.add(newOpt);
+                    unitSel.value = info.unit;
+                }
+                unitSel.classList.add('auto-filled');
+            }
+        }
+        if (info.buying_price > 0) {
+            const bp = document.getElementById('purchaseEquipBuyingPrice');
+            if (bp) { bp.value = formatMoneyInput(Math.round(info.buying_price)); bp.classList.add('auto-filled'); }
+        }
+        if (info.selling_price > 0) {
+            const sp = document.getElementById('purchaseEquipSellingPrice');
+            if (sp) { sp.value = formatMoneyInput(Math.round(info.selling_price)); sp.classList.add('auto-filled'); }
+        }
+        if (info.supplier) {
+            const sup = document.getElementById('purchaseEquipSupplier');
+            if (sup) { sup.value = info.supplier; sup.classList.add('auto-filled'); }
+        }
+        if (info.reorder_level > 0) {
+            const rl = document.getElementById('purchaseEquipReorderLevel');
+            if (rl) rl.value = info.reorder_level;
+        }
+        
+        generateBatch('equip');
+        
+        const qtyInput = document.getElementById('purchaseEquipQuantity');
+        if (qtyInput) qtyInput.focus();
+    }
+
+    // ================================================================
+    // RESET FORMS
+    // ================================================================
+    function resetMedicineForm() {
+        document.querySelectorAll('#addMedicineForm .auto-filled').forEach(el => {
+            el.classList.remove('auto-filled');
+        });
+        
+        const reorderExisting = document.getElementById('reorderExistingNote');
+        const reorderNew = document.getElementById('reorderNewNote');
+        const reorderIcon = document.getElementById('reorderIcon');
+        const batchInfo = document.getElementById('medicineBatchInfo');
+        
+        if (reorderExisting) reorderExisting.classList.remove('show');
+        if (reorderNew) reorderNew.classList.add('show');
+        if (reorderIcon) reorderIcon.style.display = 'none';
+        if (batchInfo) batchInfo.style.display = 'none';
+        
+        const rl = document.getElementById('purchaseReorderLevel');
+        if (rl) {
+            rl.value = 10;
+            rl.classList.remove('editable-reorder');
+        }
+        
+        generateBatch('med');
+    }
+    
+    function resetEquipmentForm() {
+        document.querySelectorAll('#addEquipmentForm .auto-filled').forEach(el => {
+            el.classList.remove('auto-filled');
+        });
+        
+        const reorderExisting = document.getElementById('equipReorderExistingNote');
+        const reorderNew = document.getElementById('equipReorderNewNote');
+        const reorderIcon = document.getElementById('equipReorderIcon');
+        const batchInfo = document.getElementById('equipmentBatchInfo');
+        
+        if (reorderExisting) reorderExisting.classList.remove('show');
+        if (reorderNew) reorderNew.classList.add('show');
+        if (reorderIcon) reorderIcon.style.display = 'none';
+        if (batchInfo) batchInfo.style.display = 'none';
+        
+        const rl = document.getElementById('purchaseEquipReorderLevel');
+        if (rl) {
+            rl.value = 5;
+            rl.classList.remove('editable-reorder');
+        }
+        
+        generateBatch('equip');
+    }
+
+    // ================================================================
+    // HELPERS
+    // ================================================================
+    function closeMessage() {
+        const box = document.getElementById('messageBox');
+        if (box) box.style.display = 'none';
+    }
+    
+    function openCancelModal() {
+        document.getElementById('cancelModal').classList.add('show');
+    }
+    
+    function closeCancelModal() {
+        document.getElementById('cancelModal').classList.remove('show');
+    }
+    
+    function openPDFView(purchaseId) {
+        window.open('purchase_pdf.php?id=' + purchaseId, '_blank');
+    }
+    
+    function generateBatch(type) {
+        const prefix = type === 'medicine' ? 'BATCH' : 'EQP';
+        const date = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+        const random = Math.random().toString(36).substring(2, 8).toUpperCase();
+        const batch = `${prefix}-${date}-${random}`;
+        
+        const inputId = type === 'medicine' ? 'purchaseBatchInput' : 'purchaseEquipBatchInput';
+        const input = document.getElementById(inputId);
+        if (input) input.value = batch;
+    }
+    
+    function toggleCategory(type) {
+        if (type === 'med') {
+            const sel = document.getElementById('purchaseCategorySelect');
+            const manual = document.getElementById('purchaseCategoryManual');
+            if (sel && manual) {
+                if (manual.style.display === 'none') {
+                    manual.style.display = 'block';
+                    sel.required = false;
+                    manual.required = true;
+                    manual.focus();
+                } else {
+                    manual.style.display = 'none';
+                    sel.required = true;
+                    manual.required = false;
+                }
+            }
+        } else {
+            const sel = document.getElementById('purchaseEquipCategorySelect');
+            const manual = document.getElementById('purchaseEquipCategoryManual');
+            if (sel && manual) {
+                if (manual.style.display === 'none') {
+                    manual.style.display = 'block';
+                    sel.required = false;
+                    manual.required = true;
+                    manual.focus();
+                } else {
+                    manual.style.display = 'none';
+                    sel.required = true;
+                    manual.required = false;
+                }
+            }
+        }
+    }
+    
+    function toggleUnit(type) {
+        if (type === 'med') {
+            const sel = document.getElementById('purchaseUnit');
+            const manual = document.getElementById('purchaseUnitManual');
+            if (sel && manual) {
+                if (manual.style.display === 'none') {
+                    manual.style.display = 'block';
+                    sel.required = false;
+                    manual.required = true;
+                    manual.focus();
+                } else {
+                    manual.style.display = 'none';
+                    sel.required = true;
+                    manual.required = false;
+                }
+            }
+        } else {
+            const sel = document.getElementById('purchaseEquipUnit');
+            const manual = document.getElementById('purchaseEquipUnitManual');
+            if (sel && manual) {
+                if (manual.style.display === 'none') {
+                    manual.style.display = 'block';
+                    sel.required = false;
+                    manual.required = true;
+                    manual.focus();
+                } else {
+                    manual.style.display = 'none';
+                    sel.required = true;
+                    manual.required = false;
+                }
+            }
+        }
+    }
+    
+    // ================================================================
+    // DISCOUNT FUNCTIONS
+    // ================================================================
     function setDiscountMode(mode) {
-        currentDiscountType = mode;
         document.getElementById('discountTypeInput').value = mode;
         
-        var btnAmount = document.getElementById('btnModeAmount');
-        var btnPercent = document.getElementById('btnModePercent');
-        var input = document.getElementById('discountValueInput');
-        var label = document.getElementById('discountInputLabel');
-        var prefix = document.getElementById('discountPrefix');
-        var suffix = document.getElementById('discountSuffix');
+        const btnAmount = document.getElementById('btnModeAmount');
+        const btnPercent = document.getElementById('btnModePercent');
+        const prefix = document.getElementById('discountPrefix');
+        const suffix = document.getElementById('discountSuffix');
+        const input = document.getElementById('discountValueInput');
+        const label = document.getElementById('discountInputLabel');
         
         if (mode === 'amount') {
-            btnAmount.classList.add('active');
-            btnPercent.classList.remove('active');
-            input.classList.remove('percent-mode');
-            input.classList.add('amount-mode');
-            label.textContent = 'Discount Amount (TSh)';
-            prefix.style.display = '';
-            suffix.style.display = 'none';
-            input.placeholder = '0';
+            btnAmount?.classList.add('active');
+            btnPercent?.classList.remove('active');
+            if (prefix) prefix.style.display = 'inline';
+            if (suffix) suffix.style.display = 'none';
+            if (input) {
+                input.classList.remove('percent-mode');
+                input.classList.add('amount-mode');
+                input.value = '0';
+            }
+            if (label) label.textContent = 'Discount Amount (TSh)';
         } else {
-            btnAmount.classList.remove('active');
-            btnPercent.classList.add('active');
-            input.classList.remove('amount-mode');
-            input.classList.add('percent-mode');
-            label.textContent = 'Discount Percent (%)';
-            prefix.style.display = 'none';
-            suffix.style.display = '';
-            input.placeholder = '0.00';
-            input.value = '0';
+            btnPercent?.classList.add('active');
+            btnAmount?.classList.remove('active');
+            if (prefix) prefix.style.display = 'none';
+            if (suffix) suffix.style.display = 'inline';
+            if (input) {
+                input.classList.add('percent-mode');
+                input.classList.remove('amount-mode');
+                input.value = '0';
+            }
+            if (label) label.textContent = 'Discount Percent (%)';
         }
         
         updateDiscountPreview();
     }
     
     function updateDiscountPreview() {
-        var input = document.getElementById('discountValueInput');
-        var previewEl = document.getElementById('discountPreviewAmount');
-        var summaryDiscount = document.getElementById('summaryDiscount');
-        var summaryFinal = document.getElementById('summaryFinal');
-        var summarySubtotal = document.getElementById('summarySubtotal');
+        const mode = document.getElementById('discountTypeInput')?.value || 'amount';
+        const input = document.getElementById('discountValueInput');
+        const subtotal = parseFloat(<?= json_encode((float)($current_purchase['total_buying_cost'] ?? 0)) ?>) || 0;
         
         if (!input) return;
         
-        var rawVal = input.value.replace(/,/g, '').replace(/[^0-9.]/g, '');
-        var value = parseFloat(rawVal) || 0;
+        const val = parseFloat(stripMoneyFormat(input.value)) || 0;
+        let discountAmount = 0;
         
-        // ✅ Discount inapunguza BUYING COST
-        var discountAmount = 0;
-        if (currentDiscountType === 'percent') {
-            value = Math.min(Math.max(value, 0), 100);
-            discountAmount = subtotalBuying * (value / 100);
+        if (mode === 'percent') {
+            discountAmount = subtotal * (Math.min(Math.max(val, 0), 100) / 100);
         } else {
-            value = Math.max(value, 0);
-            discountAmount = Math.min(value, subtotalBuying);
+            discountAmount = Math.min(Math.max(val, 0), subtotal);
         }
         
-        var finalBuying = Math.max(subtotalBuying - discountAmount, 0);
+        const finalBuying = Math.max(subtotal - discountAmount, 0);
         
-        if (previewEl) previewEl.textContent = '-TSh ' + Math.round(discountAmount).toLocaleString();
-        if (summaryDiscount) summaryDiscount.textContent = Math.round(discountAmount).toLocaleString();
+        const preview = document.getElementById('discountPreviewAmount');
+        const summaryDisc = document.getElementById('summaryDiscount');
+        const summaryFinal = document.getElementById('summaryFinal');
+        
+        if (preview) preview.textContent = '-TSh ' + Math.round(discountAmount).toLocaleString();
+        if (summaryDisc) summaryDisc.textContent = Math.round(discountAmount).toLocaleString();
         if (summaryFinal) summaryFinal.textContent = Math.round(finalBuying).toLocaleString();
-        if (summarySubtotal) summarySubtotal.textContent = Math.round(subtotalBuying).toLocaleString();
     }
     
     function clearDiscount() {
-        if (!confirm('Clear the discount?')) return;
-        
-        var input = document.getElementById('discountValueInput');
-        input.value = '0';
-        
-        var form = document.getElementById('discountForm');
-        if (form) form.submit();
+        const input = document.getElementById('discountValueInput');
+        if (input) {
+            input.value = '0';
+            updateDiscountPreview();
+        }
     }
     
-    // FOOTER TIME
-    setInterval(function() {
-        var now = new Date();
-        var timeStr = now.toLocaleTimeString('en-US', {
-            hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: true
-        });
-        var ftEl = document.getElementById('footerTime');
-        if (ftEl) ftEl.textContent = timeStr;
-    }, 1000);
-
-    document.addEventListener('wheel', function(e) {
-        if (document.activeElement && 
-            (document.activeElement.type === 'number' || 
-             document.activeElement.classList.contains('numeric-only'))) {
-            document.activeElement.blur();
-        }
-    }, { passive: true });
-
-    function setupNumericOnlyInputsPurch() {
-        document.querySelectorAll('.numeric-only').forEach(function(input) {
-            if (input.dataset.numericInit) return;
-            input.dataset.numericInit = 'true';
-            
-            input.addEventListener('keypress', function(e) {
-                var char = String.fromCharCode(e.which);
-                if (!/[0-9]/.test(char) && e.which !== 8 && e.which !== 0 && e.which !== 46) {
-                    e.preventDefault();
-                }
-            });
-            
-            input.addEventListener('input', function() {
-                var cursorPos = this.selectionStart;
-                var oldVal = this.value;
-                this.value = this.value.replace(/[^0-9]/g, '');
-                if (oldVal !== this.value) {
-                    this.setSelectionRange(cursorPos - 1, cursorPos - 1);
-                }
-            });
-            
-            input.addEventListener('wheel', function(e) {
-                e.preventDefault();
-                this.blur();
-            }, { passive: false });
-            
-            input.addEventListener('keydown', function(e) {
-                if (e.key === 'ArrowUp' || e.key === 'ArrowDown') e.preventDefault();
-            });
-            
-            input.addEventListener('paste', function(e) {
-                e.preventDefault();
-                var pasted = (e.clipboardData || window.clipboardData).getData('text');
-                var numbers = pasted.replace(/[^0-9]/g, '');
-                if (numbers) document.execCommand('insertText', false, numbers);
-            });
-        });
-    }
-
-    document.addEventListener('DOMContentLoaded', setupNumericOnlyInputsPurch);
-    new MutationObserver(function() { setTimeout(setupNumericOnlyInputsPurch, 100); }).observe(document.body, { childList: true, subtree: true });
-
-    function closeMessage() {
-        var messageBox = document.getElementById('messageBox');
-        if (messageBox) messageBox.style.display = 'none';
-    }
-
-    setTimeout(function() {
-        var messageBox = document.getElementById('messageBox');
-        if (messageBox) messageBox.style.display = 'none';
-    }, 5000);
-
-    function generateBatch(type) {
-        var now = new Date();
-        var dateStr = now.getFullYear() + String(now.getMonth() + 1).padStart(2, '0') + String(now.getDate()).padStart(2, '0');
-        var random = Math.random().toString(36).substring(2, 8).toUpperCase();
-        var prefix = type === 'med' ? 'BATCH' : 'EQP';
-        var batch = prefix + '-' + dateStr + '-' + random;
-        var inputId = type === 'med' ? 'purchaseBatchInput' : 'purchaseEquipBatchInput';
-        var input = document.getElementById(inputId);
-        if (input) input.value = batch;
-    }
-
-    function toggleCategory(type) {
-        var select, manual;
-        if (type === 'med') {
-            select = document.getElementById('purchaseCategorySelect');
-            manual = document.getElementById('purchaseCategoryManual');
-        } else if (type === 'equip') {
-            select = document.getElementById('purchaseEquipCategorySelect');
-            manual = document.getElementById('purchaseEquipCategoryManual');
-        } else return;
-        
-        if (!select || !manual) return;
-        
-        if (manual.style.display === 'none') {
-            manual.style.display = 'block';
-            select.style.display = 'none';
-            manual.focus();
-            manual.required = true;
-            select.required = false;
-            select.value = '';
-        } else {
-            manual.style.display = 'none';
-            select.style.display = 'block';
-            select.value = '';
-            manual.required = false;
-            select.required = true;
-        }
-    }
-
-    function toggleUnit(type) {
-        var select, manual;
-        if (type === 'med') {
-            select = document.getElementById('purchaseUnit');
-            manual = document.getElementById('purchaseUnitManual');
-        } else if (type === 'equip') {
-            select = document.getElementById('purchaseEquipUnit');
-            manual = document.getElementById('purchaseEquipUnitManual');
-        } else return;
-        
-        if (!select || !manual) return;
-        
-        if (manual.style.display === 'none') {
-            manual.style.display = 'block';
-            select.style.display = 'none';
-            manual.focus();
-            manual.required = true;
-            select.required = false;
-            select.value = '';
-        } else {
-            manual.style.display = 'none';
-            select.style.display = 'block';
-            select.value = '';
-            manual.required = false;
-            select.required = true;
-            manual.value = '';
-        }
-    }
-
-    function openCancelModal() {
-        var modal = document.getElementById('cancelModal');
-        if (modal) {
-            modal.classList.add('show');
-            document.body.style.overflow = 'hidden';
-        }
-    }
-
-    function closeCancelModal() {
-        var modal = document.getElementById('cancelModal');
-        if (modal) {
-            modal.classList.remove('show');
-            document.body.style.overflow = 'auto';
-        }
-        var select = document.getElementById('cancelReasonSelect');
-        var otherGroup = document.getElementById('otherReasonGroup');
-        var text = document.getElementById('cancelReasonText');
-        if (select) select.value = '';
-        if (otherGroup) otherGroup.style.display = 'none';
-        if (text) { text.value = ''; text.required = false; }
-    }
-
-    function toggleOtherReason() {
-        var select = document.getElementById('cancelReasonSelect');
-        var otherGroup = document.getElementById('otherReasonGroup');
-        var text = document.getElementById('cancelReasonText');
-        if (!select || !otherGroup || !text) return;
-        
-        if (select.value === 'Other') {
-            otherGroup.style.display = 'block';
-            text.required = true;
-            text.focus();
-        } else {
-            otherGroup.style.display = 'none';
-            text.required = false;
-            text.value = '';
-        }
-    }
-
+    // ================================================================
+    // INIT on DOM ready
+    // ================================================================
     document.addEventListener('DOMContentLoaded', function() {
-        var cancelForm = document.getElementById('cancelForm');
-        if (cancelForm) {
-            cancelForm.addEventListener('submit', function(e) {
-                var select = document.getElementById('cancelReasonSelect');
-                var text = document.getElementById('cancelReasonText');
-                var finalInput = document.getElementById('cancelReasonFinal');
-                
-                var finalReason = '';
-                
-                if (select.value === 'Other') {
-                    if (!text.value.trim()) {
-                        e.preventDefault();
-                        alert('Please type your reason!');
-                        text.focus();
-                        return false;
-                    }
-                    finalReason = text.value.trim();
-                } else if (select.value) {
-                    finalReason = select.value;
-                } else {
-                    e.preventDefault();
-                    alert('Please select a reason!');
-                    select.focus();
-                    return false;
-                }
-                
-                finalInput.value = finalReason;
-                
-                if (!confirm('⚠️ Are you sure? All items will be permanently deleted!')) {
-                    e.preventDefault();
-                    return false;
-                }
-                
-                var btn = document.getElementById('confirmCancelBtn');
-                if (btn) {
-                    btn.disabled = true;
-                    btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Cancelling...';
-                }
-            });
+        // Init money formatting
+        initMoneyFormatting();
+        hookAllForms();
+        observeNewInputs();
+        
+        // Update reorder info on load
+        const medIn = document.getElementById('purchaseMedicineName');
+        if (medIn && medIn.value) {
+            updateReorderInfo('medicine', medIn.value);
+        }
+        
+        const equipIn = document.getElementById('purchaseEquipmentName');
+        if (equipIn && equipIn.value) {
+            updateReorderInfo('equipment', equipIn.value);
+        }
+        
+        // Update discount preview on load
+        if (document.getElementById('discountValueInput')) {
+            updateDiscountPreview();
         }
     });
-
-    function openPDFView(purchaseId) {
-        var modal = document.getElementById('pdfModal');
-        var content = document.getElementById('pdfInvoiceContent');
-        
-        modal.classList.add('show');
-        document.body.style.overflow = 'hidden';
-        
-        content.innerHTML = '<div style="text-align:center;padding:30px;color:#64748B;"><i class="fas fa-spinner fa-spin" style="font-size:2rem;"></i><p>Loading invoice...</p></div>';
-        
-        fetch('get_invoice.php?id=' + purchaseId)
-            .then(function(r) { return r.text(); })
-            .then(function(html) { content.innerHTML = html; })
-            .catch(function(error) {
-                content.innerHTML = '<div style="text-align:center;padding:30px;color:#DC2626;"><i class="fas fa-exclamation-circle" style="font-size:2rem;"></i><p>Error: ' + error.message + '</p></div>';
-            });
-    }
-
-    function closePDF() {
-        var modal = document.getElementById('pdfModal');
-        if (modal) {
-            modal.classList.remove('show');
-            document.body.style.overflow = 'auto';
-        }
-    }
-
-    function printPDFInvoice() {
-        var content = document.getElementById('pdfInvoiceContent');
-        if (!content) return;
-        
-        var printContents = content.innerHTML;
-        var win = window.open('', '_blank', 'width=900,height=700');
-        if (!win) {
-            var originalContents = document.body.innerHTML;
-            document.body.innerHTML = printContents;
-            window.print();
-            document.body.innerHTML = originalContents;
-            return;
-        }
-        
-        win.document.write('<!DOCTYPE html><html><head><title>Invoice</title>');
-        win.document.write('<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css">');
-        win.document.write('<style>body{font-family:Arial;padding:20px;}</style>');
-        win.document.write('</head><body>');
-        win.document.write('<div class="invoice-container">' + printContents + '</div>');
-        win.document.write('</body></html>');
-        win.document.close();
-        
-        setTimeout(function() { win.focus(); win.print(); win.close(); }, 500);
-    }
-
-    document.addEventListener('keydown', function(e) {
-        if (e.key === 'Escape') {
-            closePDF();
-            closeCancelModal();
-        }
-    });
-
-    document.getElementById('pdfModal')?.addEventListener('click', function(e) {
-        if (e.target === this) closePDF();
-    });
-
-    document.getElementById('cancelModal')?.addEventListener('click', function(e) {
-        if (e.target === this) closeCancelModal();
-    });
-
-    // MONEY FORMATTING
-    (function() {
-        function formatWithCommas(value) {
-            if (!value) return '';
-            var clean = value.toString().replace(/[^0-9.]/g, '');
-            var parts = clean.split('.');
-            var integerPart = parts[0] || '0';
-            var decimalPart = parts.length > 1 ? '.' + parts[1] : '';
-            
-            if (integerPart.length > 3) {
-                var formatted = '';
-                var counter = 0;
-                for (var i = integerPart.length - 1; i >= 0; i--) {
-                    counter++;
-                    formatted = integerPart[i] + formatted;
-                    if (counter % 3 === 0 && i !== 0) formatted = ',' + formatted;
-                }
-                integerPart = formatted;
-            }
-            return integerPart + decimalPart;
-        }
-        
-        function initMoneyInputs() {
-            document.querySelectorAll('.money-input').forEach(function(input) {
-                if (input.dataset.moneyInit) return;
-                input.dataset.moneyInit = 'true';
-                
-                input.addEventListener('input', function() {
-                    if (this.id === 'discountValueInput' && currentDiscountType === 'percent') {
-                        updateDiscountPreview();
-                        return;
-                    }
-                    
-                    var cursorPos = this.selectionStart;
-                    var before = this.value.length;
-                    var formatted = formatWithCommas(this.value);
-                    if (formatted !== this.value) {
-                        this.value = formatted;
-                        var diff = formatted.length - before;
-                        this.setSelectionRange(cursorPos + diff, cursorPos + diff);
-                    }
-                    
-                    if (this.id === 'discountValueInput') updateDiscountPreview();
-                });
-                
-                input.addEventListener('focus', function() {
-                    this.value = this.value.replace(/,/g, '');
-                    this.select();
-                });
-                
-                input.addEventListener('blur', function() {
-                    if (this.value) {
-                        if (this.id === 'discountValueInput' && currentDiscountType === 'percent') {
-                            var v = parseFloat(this.value.replace(/[^0-9.]/g, '')) || 0;
-                            this.value = v.toFixed(2);
-                        } else {
-                            this.value = formatWithCommas(this.value);
-                        }
-                    } else {
-                        this.value = '0';
-                    }
-                });
-            });
-        }
-        
-        if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', initMoneyInputs);
-        else initMoneyInputs();
-        
-        new MutationObserver(function() { setTimeout(initMoneyInputs, 100); }).observe(document.body, { childList: true, subtree: true });
-    })();
-
-    // AUTOCOMPLETE - MEDICINE
-    (function() {
-        var medicineData = <?= json_encode($all_medicines) ?>;
-        var input = document.getElementById('purchaseMedicineName');
-        var autocomplete = document.getElementById('purchaseMedicineAutocomplete');
-        var medicineIdInput = document.getElementById('purchaseMedicineId');
-        var batchInfoDiv = document.getElementById('medicineBatchInfo');
-        var batchesCountSpan = document.getElementById('existingBatchesCount');
-        
-        if (!input || !autocomplete) return;
-        
-        input.addEventListener('input', function() {
-            var query = this.value.toLowerCase().trim();
-            if (query.length < 1) { autocomplete.classList.remove('show'); return; }
-            
-            var matches = medicineData.filter(function(item) {
-                return item.medication_name.toLowerCase().includes(query);
-            });
-            
-            if (matches.length === 0) { autocomplete.classList.remove('show'); return; }
-            
-            var html = '';
-            matches.forEach(function(item) {
-                html += '<div class="autocomplete-item-pp" ' +
-                    'data-id="' + item.id + '" ' +
-                    'data-name="' + escapeHtml(item.medication_name) + '" ' +
-                    'data-category="' + escapeHtml(item.category || '') + '" ' +
-                    'data-unit="' + escapeHtml(item.unit || 'pcs') + '" ' +
-                    'data-cost="' + (item.unit_cost || 0) + '" ' +
-                    'data-price="' + (item.selling_price || 0) + '" ' +
-                    'data-reorder="' + (item.reorder_level || 10) + '" ' +
-                    'data-supplier="' + escapeHtml(item.supplier || '') + '">' +
-                    '<strong>' + escapeHtml(item.medication_name) + '</strong>' +
-                    '<span class="item-detail-pp">' +
-                        'Category: ' + escapeHtml(item.category || 'N/A') + 
-                        ' | Unit: ' + escapeHtml(item.unit || 'pcs') + 
-                        ' | Buy: TSh ' + Number(item.unit_cost || 0).toLocaleString() + 
-                        ' | Sell: TSh ' + Number(item.selling_price || 0).toLocaleString() +
-                    '</span>' +
-                    '</div>';
-            });
-            
-            autocomplete.innerHTML = html;
-            autocomplete.classList.add('show');
-            
-            autocomplete.querySelectorAll('.autocomplete-item-pp').forEach(function(item) {
-                item.addEventListener('click', function() {
-                    input.value = this.dataset.name;
-                    if (medicineIdInput) medicineIdInput.value = this.dataset.id;
-                    autocomplete.classList.remove('show');
-                    
-                    var catVal = this.dataset.category;
-                    var catSelect = document.getElementById('purchaseCategorySelect');
-                    var catManual = document.getElementById('purchaseCategoryManual');
-                    if (catVal && catSelect && catManual) {
-                        var found = false;
-                        for (var i = 0; i < catSelect.options.length; i++) {
-                            if (catSelect.options[i].value === catVal) {
-                                catSelect.value = catVal;
-                                found = true;
-                                break;
-                            }
-                        }
-                        if (!found) {
-                            catManual.style.display = 'block';
-                            catSelect.style.display = 'none';
-                            catManual.value = catVal;
-                            catManual.required = true;
-                            catSelect.required = false;
-                        } else {
-                            catManual.style.display = 'none';
-                            catSelect.style.display = 'block';
-                            catManual.required = false;
-                            catSelect.required = true;
-                        }
-                    }
-                    
-                    var unitVal = this.dataset.unit;
-                    var unitSelect = document.getElementById('purchaseUnit');
-                    var unitManual = document.getElementById('purchaseUnitManual');
-                    if (unitVal && unitSelect && unitManual) {
-                        var unitFound = false;
-                        for (var j = 0; j < unitSelect.options.length; j++) {
-                            if (unitSelect.options[j].value === unitVal) {
-                                unitSelect.value = unitVal;
-                                unitFound = true;
-                                break;
-                            }
-                        }
-                        if (!unitFound) {
-                            unitManual.style.display = 'block';
-                            unitSelect.style.display = 'none';
-                            unitManual.value = unitVal;
-                            unitManual.required = true;
-                            unitSelect.required = false;
-                        } else {
-                            unitManual.style.display = 'none';
-                            unitSelect.style.display = 'block';
-                            unitManual.required = false;
-                            unitSelect.required = true;
-                        }
-                    }
-                    
-                    if (document.getElementById('purchaseBuyingPrice')) 
-                        document.getElementById('purchaseBuyingPrice').value = Number(this.dataset.cost || 0).toLocaleString();
-                    if (document.getElementById('purchaseUnitPrice')) 
-                        document.getElementById('purchaseUnitPrice').value = Number(this.dataset.price || 0).toLocaleString();
-                    if (document.getElementById('purchaseReorderLevel')) 
-                        document.getElementById('purchaseReorderLevel').value = this.dataset.reorder || 10;
-                    if (document.getElementById('purchaseSupplier')) 
-                        document.getElementById('purchaseSupplier').value = this.dataset.supplier || '';
-                    
-                    if (batchInfoDiv && batchesCountSpan) {
-                        batchInfoDiv.style.display = 'block';
-                        batchesCountSpan.textContent = '1+';
-                    }
-                    
-                    var qtyInput = document.getElementById('purchaseQuantity');
-                    if (qtyInput) qtyInput.focus();
-                });
-            });
-        });
-        
-        document.addEventListener('click', function(e) {
-            if (!e.target.closest('.autocomplete-container-pp')) autocomplete.classList.remove('show');
-        });
-    })();
-
-    // AUTOCOMPLETE - EQUIPMENT
-    (function() {
-        var equipmentData = <?= json_encode($all_equipment) ?>;
-        var input = document.getElementById('purchaseEquipmentName');
-        var autocomplete = document.getElementById('purchaseEquipmentAutocomplete');
-        var equipmentIdInput = document.getElementById('purchaseEquipmentId');
-        
-        if (!input || !autocomplete) return;
-        
-        input.addEventListener('input', function() {
-            var query = this.value.toLowerCase().trim();
-            if (query.length < 1) { autocomplete.classList.remove('show'); return; }
-            
-            var matches = equipmentData.filter(function(item) {
-                return item.equipment_name.toLowerCase().includes(query);
-            });
-            
-            if (matches.length === 0) { autocomplete.classList.remove('show'); return; }
-            
-            var html = '';
-            matches.forEach(function(item) {
-                html += '<div class="autocomplete-item-pp" ' +
-                    'data-id="' + item.id + '" ' +
-                    'data-name="' + escapeHtml(item.equipment_name) + '" ' +
-                    'data-category="' + escapeHtml(item.category || '') + '" ' +
-                    'data-unit="' + escapeHtml(item.unit || 'pcs') + '" ' +
-                    'data-cost="' + (item.unit_cost || 0) + '" ' +
-                    'data-price="' + (item.selling_price || 0) + '" ' +
-                    'data-reorder="' + (item.reorder_level || 5) + '" ' +
-                    'data-supplier="' + escapeHtml(item.supplier || '') + '">' +
-                    '<strong>' + escapeHtml(item.equipment_name) + '</strong>' +
-                    '<span class="item-detail-pp">' +
-                        'Category: ' + escapeHtml(item.category || 'N/A') + 
-                        ' | Unit: ' + escapeHtml(item.unit || 'pcs') + 
-                        ' | Buy: TSh ' + Number(item.unit_cost || 0).toLocaleString() + 
-                        ' | Sell: TSh ' + Number(item.selling_price || 0).toLocaleString() +
-                    '</span>' +
-                    '</div>';
-            });
-            
-            autocomplete.innerHTML = html;
-            autocomplete.classList.add('show');
-            
-            autocomplete.querySelectorAll('.autocomplete-item-pp').forEach(function(item) {
-                item.addEventListener('click', function() {
-                    input.value = this.dataset.name;
-                    if (equipmentIdInput) equipmentIdInput.value = this.dataset.id;
-                    autocomplete.classList.remove('show');
-                    
-                    var catVal = this.dataset.category;
-                    var catSelect = document.getElementById('purchaseEquipCategorySelect');
-                    var catManual = document.getElementById('purchaseEquipCategoryManual');
-                    if (catVal && catSelect && catManual) {
-                        var found = false;
-                        for (var i = 0; i < catSelect.options.length; i++) {
-                            if (catSelect.options[i].value === catVal) {
-                                catSelect.value = catVal;
-                                found = true;
-                                break;
-                            }
-                        }
-                        if (!found) {
-                            catManual.style.display = 'block';
-                            catSelect.style.display = 'none';
-                            catManual.value = catVal;
-                            catManual.required = true;
-                            catSelect.required = false;
-                        } else {
-                            catManual.style.display = 'none';
-                            catSelect.style.display = 'block';
-                            catManual.required = false;
-                            catSelect.required = true;
-                        }
-                    }
-                    
-                    var unitVal = this.dataset.unit;
-                    var unitSelect = document.getElementById('purchaseEquipUnit');
-                    var unitManual = document.getElementById('purchaseEquipUnitManual');
-                    if (unitVal && unitSelect && unitManual) {
-                        var unitFound = false;
-                        for (var j = 0; j < unitSelect.options.length; j++) {
-                            if (unitSelect.options[j].value === unitVal) {
-                                unitSelect.value = unitVal;
-                                unitFound = true;
-                                break;
-                            }
-                        }
-                        if (!unitFound) {
-                            unitManual.style.display = 'block';
-                            unitSelect.style.display = 'none';
-                            unitManual.value = unitVal;
-                            unitManual.required = true;
-                            unitSelect.required = false;
-                        } else {
-                            unitManual.style.display = 'none';
-                            unitSelect.style.display = 'block';
-                            unitManual.required = false;
-                            unitSelect.required = true;
-                        }
-                    }
-                    
-                    if (document.getElementById('purchaseEquipBuyingPrice')) 
-                        document.getElementById('purchaseEquipBuyingPrice').value = Number(this.dataset.cost || 0).toLocaleString();
-                    if (document.getElementById('purchaseEquipSellingPrice')) 
-                        document.getElementById('purchaseEquipSellingPrice').value = Number(this.dataset.price || 0).toLocaleString();
-                    if (document.getElementById('purchaseEquipReorderLevel')) 
-                        document.getElementById('purchaseEquipReorderLevel').value = this.dataset.reorder || 5;
-                    if (document.getElementById('purchaseEquipSupplier')) 
-                        document.getElementById('purchaseEquipSupplier').value = this.dataset.supplier || '';
-                    
-                    var qtyInput = document.getElementById('purchaseEquipQuantity');
-                    if (qtyInput) qtyInput.focus();
-                });
-            });
-        });
-        
-        document.addEventListener('click', function(e) {
-            if (!e.target.closest('.autocomplete-container-pp')) autocomplete.classList.remove('show');
-        });
-    })();
-
-    function escapeHtml(text) {
-        if (!text) return '';
-        var div = document.createElement('div');
-        div.textContent = text;
-        return div.innerHTML;
-    }
-
-    console.log('%c💊 Braick - Pharmacy Purchases V10.1', 'font-size:18px; font-weight:bold; color:#0B5ED7;');
-    console.log('%c✅ Discount inapunguza BUYING COST (sio selling)', 'font-size:13px; color:#34D399; font-weight:bold;');
-    console.log('%c✅ Global Discount: Amount (default) au Percent', 'font-size:13px; color:#34D399;');
-    console.log('%c✅ Inventory unit_cost inakuwa baada ya discount', 'font-size:13px; color:#34D399;');
-    console.log('%c✅ Selling price haibadiliki', 'font-size:13px; color:#34D399;');
 </script>
 
 </body>

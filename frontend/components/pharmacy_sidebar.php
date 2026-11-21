@@ -1,34 +1,26 @@
 <?php
 // ================================================================
 // FILE: frontend/components/pharmacy_sidebar.php
-// PHARMACY - SHARED SIDEBAR V12
+// PHARMACY - SHARED SIDEBAR V13
+// ✅ V13: LOW STOCK BADGE imerekebishwa - inatumia logic SAWA na low_stock.php
+// ✅ V13: Low stock = COUNT(medication_name) yenye total_qty ≤ reorder_level MOJA
+// ✅ V13: Total low stock = low + out (sawa na card ya kwanza kwenye low_stock.php)
 // ✅ V12: HEARTBEAT - Update last_online kila page load
 // ✅ V12: Catch block HAIBADILISHE status kwa network error
 // ✅ V11: Daily Activities menu (below Expired Stock)
 // ✅ V10: Toggle button (hamburger) - mobile only
-// ✅ Design sawa na laboratory sidebar
-// ✅ Online/Offline status from DB (login/logout aware)
 // BRAICK DISPENSARY
 // ================================================================
 
-// ================================================================
-// START SESSION
-// ================================================================
 if (session_status() === PHP_SESSION_NONE) {
     session_start();
 }
 
-// ================================================================
-// LOGIN PROTECTION
-// ================================================================
 if (!isset($_SESSION['user_id']) || !isset($_SESSION['role'])) {
     header('Location: /dispensary_system/frontend/pages/login.php');
     exit;
 }
 
-// ================================================================
-// CHECK USER ACCESS
-// ================================================================
 $allowed_roles = ['pharmacy', 'admin'];
 if (!in_array($_SESSION['role'], $allowed_roles)) {
     $role = $_SESSION['role'];
@@ -42,9 +34,6 @@ if (!in_array($_SESSION['role'], $allowed_roles)) {
     exit;
 }
 
-// ================================================================
-// GET USER DATA FROM SESSION
-// ================================================================
 $user_id = $_SESSION['user_id'] ?? 0;
 $user_full_name = $_SESSION['full_name'] ?? 'Pharmacy';
 $user_role = $_SESSION['role'] ?? 'pharmacy';
@@ -53,9 +42,6 @@ $user_branch_name = $_SESSION['branch_name'] ?? 'Dodoma';
 $username = $_SESSION['username'] ?? '';
 $profile_pic = $_SESSION['profile_pic'] ?? '';
 
-// ================================================================
-// INCLUDE DATABASE
-// ================================================================
 require_once __DIR__ . '/../../backend/config/database.php';
 
 try {
@@ -65,7 +51,7 @@ try {
 }
 
 // ================================================================
-// ✅ V12 HEARTBEAT: Update user online status kila page load
+// HEARTBEAT
 // ================================================================
 if ($db !== null && $user_id > 0) {
     try {
@@ -78,7 +64,7 @@ if ($db !== null && $user_id > 0) {
 }
 
 // ================================================================
-// ✅ GET USER ONLINE STATUS FROM DATABASE
+// GET USER ONLINE STATUS
 // ================================================================
 $user_is_online = 0;
 if ($db !== null && $user_id > 0) {
@@ -95,7 +81,6 @@ if ($db !== null && $user_id > 0) {
                 $user_is_online = 1;
                 $_SESSION['is_online'] = 1;
             } elseif ($last_online && (time() - strtotime($last_online)) < 300) {
-                // Ndani ya dakika 5 - considered online
                 $user_is_online = 1;
                 $_SESSION['is_online'] = 1;
             } else {
@@ -134,7 +119,6 @@ if ($db !== null) {
     } catch (Exception $e) {}
 }
 
-// Site logo path
 if (!empty($site_logo)) {
     $site_logo_path = '/dispensary_system/frontend/assets/uploads/settings/' . $site_logo;
 } else {
@@ -142,10 +126,12 @@ if (!empty($site_logo)) {
 }
 
 // ================================================================
-// GET INITIAL STATISTICS FOR BADGES
+// GET STATISTICS FOR BADGES
 // ================================================================
 $pending_prescriptions = 0;
 $low_stock_count = 0;
+$low_stock_only = 0;
+$out_of_stock_sidebar = 0;
 $expired_count = 0;
 $today_sales = 0;
 $today_otc = 0;
@@ -177,17 +163,50 @@ if ($db !== null && isset($_SESSION['user_id'])) {
         $stmt->execute([$user_branch_id]);
         $total_dispensed = (int)($stmt->fetch(PDO::FETCH_ASSOC)['count'] ?? 0);
         
-        // 4. Low Stock
+        // ============================================================
+        // ✅ V13 FIX: LOW STOCK - Tumia logic SAWA na low_stock.php
+        // Low stock = total_qty ≤ reorder_level MOJA (batch ya kwanza yenye qty > 0)
+        // Total = low + out (sawa na card ya kwanza kwenye low_stock.php)
+        // ============================================================
         $stmt = $db->prepare("
-            SELECT COUNT(*) as count 
-            FROM medications_inventory 
-            WHERE branch_id = ? 
-            AND quantity <= IFNULL(reorder_level, 10)
-            AND quantity > 0 
-            AND status = 'active'
+            SELECT 
+                m.medication_name,
+                m.branch_id,
+                SUM(CASE WHEN m.status = 'active' AND (m.expiry_date IS NULL OR m.expiry_date >= CURDATE() OR m.expiry_date = '0000-00-00') THEN m.quantity ELSE 0 END) as total_qty,
+                (
+                    SELECT COALESCE(m2.reorder_level, 0)
+                    FROM medications_inventory m2 
+                    WHERE m2.medication_name = m.medication_name 
+                      AND m2.branch_id = m.branch_id
+                      AND m2.quantity > 0 
+                      AND m2.status = 'active'
+                      AND (m2.expiry_date IS NULL OR m2.expiry_date >= CURDATE() OR m2.expiry_date = '0000-00-00')
+                    ORDER BY m2.id ASC 
+                    LIMIT 1
+                ) as reorder_single
+            FROM medications_inventory m
+            WHERE m.branch_id = ? AND m.status = 'active'
+            GROUP BY m.medication_name, m.branch_id
         ");
         $stmt->execute([$user_branch_id]);
-        $low_stock_count = (int)($stmt->fetch(PDO::FETCH_ASSOC)['count'] ?? 0);
+        $low_stock_groups = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        
+        foreach ($low_stock_groups as $g) {
+            $total_q = (int)($g['total_qty'] ?? 0);
+            $reorder_single = (int)($g['reorder_single'] ?? 0);
+            
+            if ($total_q <= 0) {
+                $out_of_stock_sidebar++;
+                continue;
+            }
+            
+            if ($reorder_single > 0 && $total_q <= $reorder_single) {
+                $low_stock_only++;
+            }
+        }
+        
+        // ✅ Total low stock = low + out
+        $low_stock_count = $low_stock_only + $out_of_stock_sidebar;
         
         // 5. Expired Stock
         $stmt = $db->prepare("
@@ -217,12 +236,12 @@ if ($db !== null && isset($_SESSION['user_id'])) {
         $stmt->execute([$user_branch_id]);
         $today_otc = (int)($stmt->fetch(PDO::FETCH_ASSOC)['count'] ?? 0);
         
-        // 8. TOTAL OTC Sales
+        // 8. Total OTC
         $stmt = $db->prepare("SELECT COUNT(*) as count FROM otc_sales WHERE branch_id = ?");
         $stmt->execute([$user_branch_id]);
         $total_otc = (int)($stmt->fetch(PDO::FETCH_ASSOC)['count'] ?? 0);
         
-        // ✅ Daily Activities - kwa pharmacy user huyu
+        // 9. Daily Activities
         try {
             $stmt = $db->prepare("SELECT COUNT(*) as count FROM daily_activities WHERE user_id = ?");
             $stmt->execute([$user_id]);
@@ -247,6 +266,8 @@ if ($db !== null && isset($_SESSION['user_id'])) {
 $initial_hash = md5(json_encode([
     'pending_prescriptions' => $pending_prescriptions,
     'low_stock' => $low_stock_count,
+    'low_stock_only' => $low_stock_only,
+    'out_of_stock' => $out_of_stock_sidebar,
     'expired' => $expired_count,
     'today_prescriptions' => $today_sales,
     'today_otc' => $today_otc,
@@ -277,6 +298,8 @@ function isActive($page) {
 $initial_data = [
     'pending_prescriptions' => $pending_prescriptions,
     'low_stock' => $low_stock_count,
+    'low_stock_only' => $low_stock_only,
+    'out_of_stock' => $out_of_stock_sidebar,
     'expired' => $expired_count,
     'today_prescriptions' => $today_sales,
     'today_otc' => $today_otc,
@@ -293,10 +316,6 @@ $initial_data = [
 ?>
 
 <style>
-    /* ================================================================
-       PHARMACY SIDEBAR - SAME DESIGN AS LABORATORY SIDEBAR
-       ================================================================ */
-    
     .sidebar {
         position: fixed;
         top: 0;
@@ -321,22 +340,14 @@ $initial_data = [
         box-shadow: 4px 0 30px rgba(0,0,0,0.5);
     }
     
-    .sidebar.hidden {
-        transform: translateX(-100%) !important;
-    }
-    
-    .sidebar.visible {
-        transform: translateX(0) !important;
-    }
+    .sidebar.hidden { transform: translateX(-100%) !important; }
+    .sidebar.visible { transform: translateX(0) !important; }
     
     .sidebar::-webkit-scrollbar { width: 4px; }
     .sidebar::-webkit-scrollbar-track { background: rgba(255,255,255,0.05); }
     .sidebar::-webkit-scrollbar-thumb { background: #6EA8FE; border-radius: 10px; }
     .sidebar::-webkit-scrollbar-thumb:hover { background: #9EC5FE; }
     
-    /* ================================================================
-       SIDEBAR TOGGLE BUTTON - FLOATING
-       ================================================================ */
     .sidebar-toggle-float {
         position: fixed;
         top: 14px;
@@ -371,57 +382,25 @@ $initial_data = [
         box-shadow: 0 6px 24px rgba(11, 94, 215, 0.5);
     }
     
-    .sidebar-toggle-float .toggle-icon {
-        transition: transform 0.3s ease;
-        font-size: 0.95rem;
-    }
+    .sidebar-toggle-float .toggle-icon { transition: transform 0.3s ease; font-size: 0.95rem; }
     
-    [data-theme="dark"] .sidebar-toggle-float {
-        background: #1E3A5F;
-        box-shadow: 0 4px 16px rgba(30, 58, 95, 0.4);
-    }
+    [data-theme="dark"] .sidebar-toggle-float { background: #1E3A5F; box-shadow: 0 4px 16px rgba(30, 58, 95, 0.4); }
+    [data-theme="dark"] .sidebar-toggle-float:hover { box-shadow: 0 6px 24px rgba(30, 58, 95, 0.6); }
     
-    [data-theme="dark"] .sidebar-toggle-float:hover {
-        box-shadow: 0 6px 24px rgba(30, 58, 95, 0.6);
-    }
-    
-    /* ================================================================
-       RESPONSIVE
-       ================================================================ */
     @media (max-width: 1024px) {
-        .sidebar-toggle-float {
-            display: none !important;
-        }
-        .sidebar-toggle-float.show {
-            display: flex !important;
-        }
-        .sidebar {
-            transform: translateX(-100%);
-            border-radius: 0 12px 12px 0;
-        }
-        .sidebar.visible {
-            transform: translateX(0) !important;
-        }
-        .sidebar.hidden {
-            transform: translateX(-100%) !important;
-        }
+        .sidebar-toggle-float { display: none !important; }
+        .sidebar-toggle-float.show { display: flex !important; }
+        .sidebar { transform: translateX(-100%); border-radius: 0 12px 12px 0; }
+        .sidebar.visible { transform: translateX(0) !important; }
+        .sidebar.hidden { transform: translateX(-100%) !important; }
     }
     
     @media (min-width: 1025px) {
-        .sidebar-toggle-float {
-            display: none !important;
-        }
-        .sidebar {
-            transform: translateX(0) !important;
-        }
-        .sidebar.hidden {
-            transform: translateX(-100%) !important;
-        }
+        .sidebar-toggle-float { display: none !important; }
+        .sidebar { transform: translateX(0) !important; }
+        .sidebar.hidden { transform: translateX(-100%) !important; }
     }
     
-    /* ================================================================
-       OVERLAY
-       ================================================================ */
     #sidebarOverlay {
         position: fixed;
         top: 0;
@@ -435,13 +414,8 @@ $initial_data = [
         -webkit-backdrop-filter: blur(4px);
         transition: opacity 0.3s ease;
     }
-    #sidebarOverlay.active {
-        display: block !important;
-    }
+    #sidebarOverlay.active { display: block !important; }
     
-    /* ================================================================
-       SIDEBAR BRAND
-       ================================================================ */
     .sidebar-brand {
         padding: 16px 14px 12px;
         border-bottom: 2px solid rgba(255,255,255,0.08);
@@ -461,9 +435,7 @@ $initial_data = [
         border: 2px solid rgba(255,255,255,0.15);
         transition: transform 0.3s ease;
     }
-    .sidebar-brand .logo:hover {
-        transform: rotate(-5deg) scale(1.05);
-    }
+    .sidebar-brand .logo:hover { transform: rotate(-5deg) scale(1.05); }
     .sidebar-brand .brand-text {
         color: white;
         font-weight: 700;
@@ -495,18 +467,9 @@ $initial_data = [
         transform: scale(1.05);
         color: white;
     }
-    @media (max-width: 1024px) {
-        .sidebar-close-btn {
-            display: block;
-        }
-    }
+    @media (max-width: 1024px) { .sidebar-close-btn { display: block; } }
     
-    /* ================================================================
-       NAVIGATION
-       ================================================================ */
-    .sidebar-nav {
-        padding: 6px 8px 12px;
-    }
+    .sidebar-nav { padding: 6px 8px 12px; }
     .sidebar-nav .nav-label {
         font-size: 0.55rem;
         text-transform: uppercase;
@@ -517,16 +480,9 @@ $initial_data = [
         font-weight: 700;
         opacity: 0.8;
     }
-    .sidebar-nav .nav-label:first-of-type {
-        margin-top: 0;
-    }
-    .sidebar-nav .nav-label .label-icon {
-        margin-right: 4px;
-    }
+    .sidebar-nav .nav-label:first-of-type { margin-top: 0; }
+    .sidebar-nav .nav-label .label-icon { margin-right: 4px; }
     
-    /* ================================================================
-       SIDEBAR LINKS
-       ================================================================ */
     .sidebar-link {
         display: flex;
         align-items: center;
@@ -568,17 +524,8 @@ $initial_data = [
         border-radius: 0 4px 4px 0;
         box-shadow: 0 0 12px rgba(10, 168, 79, 0.5);
     }
-    .sidebar-link i {
-        width: 20px;
-        text-align: center;
-        font-size: 0.9rem;
-        flex-shrink: 0;
-        opacity: 0.8;
-    }
-    .sidebar-link:hover i,
-    .sidebar-link.active i {
-        opacity: 1;
-    }
+    .sidebar-link i { width: 20px; text-align: center; font-size: 0.9rem; flex-shrink: 0; opacity: 0.8; }
+    .sidebar-link:hover i, .sidebar-link.active i { opacity: 1; }
     .sidebar-link .link-text {
         flex: 1;
         white-space: nowrap;
@@ -587,9 +534,6 @@ $initial_data = [
         font-size: 0.85rem;
     }
     
-    /* ================================================================
-       BADGES
-       ================================================================ */
     .sidebar-link .badge {
         margin-left: auto;
         background: rgba(255,255,255,0.12);
@@ -604,85 +548,37 @@ $initial_data = [
         text-align: center;
         border: 1px solid rgba(255,255,255,0.05);
     }
-    .sidebar-link .badge.danger {
-        background: #EF4444;
-        animation: pulse-badge 2s infinite;
-        border-color: #EF4444;
-    }
-    .sidebar-link .badge.warning {
-        background: #D97706;
-        border-color: #D97706;
-    }
-    .sidebar-link .badge.success {
-        background: #059669;
-        border-color: #059669;
-    }
-    .sidebar-link .badge.blue {
-        background: #0B5ED7;
-        border-color: #0B5ED7;
-    }
-    .sidebar-link .badge.purple {
-        background: #7C3AED;
-        border-color: #7C3AED;
-    }
-    .sidebar-link .badge.orange {
-        background: #EA580C;
-        border-color: #EA580C;
-    }
-    .sidebar-link .badge.teal {
-        background: #0D9488;
-        border-color: #0D9488;
-    }
-    .sidebar-link .badge.green {
-        background: #059669;
-        border-color: #059669;
-    }
-    .sidebar-link .badge.red {
-        background: #DC2626;
-        border-color: #DC2626;
-        animation: pulse-badge 2s infinite;
-    }
-    .sidebar-link:hover .badge {
-        background: rgba(255,255,255,0.2);
-        transform: scale(1.05);
-    }
-    .sidebar-link.active .badge {
-        background: rgba(255,255,255,0.2);
-        color: white;
-    }
+    .sidebar-link .badge.danger { background: #EF4444; animation: pulse-badge 2s infinite; border-color: #EF4444; }
+    .sidebar-link .badge.warning { background: #D97706; border-color: #D97706; }
+    .sidebar-link .badge.success { background: #059669; border-color: #059669; }
+    .sidebar-link .badge.blue { background: #0B5ED7; border-color: #0B5ED7; }
+    .sidebar-link .badge.purple { background: #7C3AED; border-color: #7C3AED; }
+    .sidebar-link .badge.orange { background: #EA580C; border-color: #EA580C; }
+    .sidebar-link .badge.teal { background: #0D9488; border-color: #0D9488; }
+    .sidebar-link .badge.green { background: #059669; border-color: #059669; }
+    .sidebar-link .badge.red { background: #DC2626; border-color: #DC2626; animation: pulse-badge 2s infinite; }
+    .sidebar-link:hover .badge { background: rgba(255,255,255,0.2); transform: scale(1.05); }
+    .sidebar-link.active .badge { background: rgba(255,255,255,0.2); color: white; }
     
     @keyframes pulse-badge {
         0%, 100% { transform: scale(1); }
         50% { transform: scale(1.08); }
     }
     
-    /* ================================================================
-       BADGE UPDATE ANIMATION
-       ================================================================ */
-    .badge-update {
-        animation: badgePop 0.4s cubic-bezier(0.34, 1.56, 0.64, 1);
-    }
+    .badge-update { animation: badgePop 0.4s cubic-bezier(0.34, 1.56, 0.64, 1); }
     @keyframes badgePop {
         0% { transform: scale(0.3); opacity: 0; }
         60% { transform: scale(1.3); }
         100% { transform: scale(1); opacity: 1; }
     }
     
-    /* ================================================================
-       DATA CHANGED FLASH
-       ================================================================ */
-    .sidebar-data-flash {
-        animation: flashGreen 0.6s ease;
-    }
+    .sidebar-data-flash { animation: flashGreen 0.6s ease; }
     @keyframes flashGreen {
         0% { background: rgba(52, 211, 153, 0.2); }
         50% { background: rgba(52, 211, 153, 0.05); }
         100% { background: transparent; }
     }
     
-    /* ================================================================
-       LOGOUT LINK
-       ================================================================ */
     .sidebar-link.logout-link {
         border-top: 2px solid rgba(255,255,255,0.06);
         padding-top: 10px;
@@ -695,13 +591,8 @@ $initial_data = [
         box-shadow: 0 4px 12px rgba(220, 38, 38, 0.4);
         transform: translateX(4px);
     }
-    .sidebar-link.logout-link i {
-        opacity: 1;
-    }
+    .sidebar-link.logout-link i { opacity: 1; }
     
-    /* ================================================================
-       LIVE INDICATOR
-       ================================================================ */
     .sidebar-live-indicator {
         display: inline-flex;
         align-items: center;
@@ -720,9 +611,6 @@ $initial_data = [
         display: inline-block;
     }
     
-    /* ================================================================
-       ✅ SIDEBAR STATUS FOOTER - ONLINE/OFFLINE ENHANCED
-       ================================================================ */
     .sidebar-status {
         padding: 8px 14px;
         border-top: 2px solid rgba(255,255,255,0.06);
@@ -747,11 +635,7 @@ $initial_data = [
         box-shadow: 0 0 8px rgba(52, 211, 153, 0.6);
         animation: pulse-dot 1.5s infinite;
     }
-    .sidebar-status .status-dot.offline {
-        background: #94A3B8;
-        box-shadow: none;
-        animation: none;
-    }
+    .sidebar-status .status-dot.offline { background: #94A3B8; box-shadow: none; animation: none; }
     .sidebar-status .status-text {
         font-size: 0.7rem;
         color: #D2E3FC;
@@ -759,12 +643,8 @@ $initial_data = [
         letter-spacing: 0.3px;
         transition: color 0.3s ease;
     }
-    .sidebar-status .status-text.online {
-        color: #34D399;
-    }
-    .sidebar-status .status-text.offline {
-        color: #94A3B8;
-    }
+    .sidebar-status .status-text.online { color: #34D399; }
+    .sidebar-status .status-text.offline { color: #94A3B8; }
     .sidebar-status .update-time {
         font-size: 0.5rem;
         color: #6EA8FE;
@@ -779,148 +659,51 @@ $initial_data = [
         50% { opacity: 0.3; transform: scale(0.8); }
     }
     
-    /* ================================================================
-       RESPONSIVE BREAKPOINTS
-       ================================================================ */
     @media (max-width: 1024px) {
-        .sidebar {
-            width: 260px;
-            border-radius: 0 12px 12px 0;
-        }
-        .sidebar.visible {
-            transform: translateX(0) !important;
-        }
-        .sidebar.hidden {
-            transform: translateX(-100%) !important;
-        }
-        #sidebarOverlay {
-            display: none;
-            z-index: 9998;
-        }
-        #sidebarOverlay.active {
-            display: block !important;
-        }
-        .sidebar-brand {
-            padding: 12px 12px 10px;
-        }
-        .sidebar-brand .logo {
-            width: 34px;
-            height: 34px;
-        }
-        .sidebar-brand .brand-text {
-            font-size: 0.85rem;
-        }
-        .sidebar-link {
-            padding: 6px 10px;
-            font-size: 0.8rem;
-            gap: 8px;
-        }
-        .sidebar-link i {
-            width: 18px;
-            font-size: 0.85rem;
-        }
-        .sidebar-link .badge {
-            font-size: 0.6rem;
-            padding: 1px 8px;
-        }
+        .sidebar { width: 260px; border-radius: 0 12px 12px 0; }
+        .sidebar.visible { transform: translateX(0) !important; }
+        .sidebar.hidden { transform: translateX(-100%) !important; }
+        #sidebarOverlay { display: none; z-index: 9998; }
+        #sidebarOverlay.active { display: block !important; }
+        .sidebar-brand { padding: 12px 12px 10px; }
+        .sidebar-brand .logo { width: 34px; height: 34px; }
+        .sidebar-brand .brand-text { font-size: 0.85rem; }
+        .sidebar-link { padding: 6px 10px; font-size: 0.8rem; gap: 8px; }
+        .sidebar-link i { width: 18px; font-size: 0.85rem; }
+        .sidebar-link .badge { font-size: 0.6rem; padding: 1px 8px; }
     }
     
     @media (max-width: 768px) {
-        .sidebar {
-            width: 280px;
-        }
-        .sidebar-toggle-float {
-            width: 36px;
-            height: 36px;
-            font-size: 0.85rem;
-            top: 12px;
-            left: 12px;
-        }
-        .sidebar-toggle-float .toggle-icon {
-            font-size: 0.85rem;
-        }
-        .sidebar-brand {
-            padding: 10px 12px 8px;
-        }
-        .sidebar-brand .logo {
-            width: 32px;
-            height: 32px;
-        }
-        .sidebar-brand .brand-text {
-            font-size: 0.8rem;
-        }
-        .sidebar-link {
-            padding: 5px 8px;
-            font-size: 0.75rem;
-        }
-        .sidebar-link i {
-            width: 16px;
-            font-size: 0.8rem;
-        }
+        .sidebar { width: 280px; }
+        .sidebar-toggle-float { width: 36px; height: 36px; font-size: 0.85rem; top: 12px; left: 12px; }
+        .sidebar-toggle-float .toggle-icon { font-size: 0.85rem; }
+        .sidebar-brand { padding: 10px 12px 8px; }
+        .sidebar-brand .logo { width: 32px; height: 32px; }
+        .sidebar-brand .brand-text { font-size: 0.8rem; }
+        .sidebar-link { padding: 5px 8px; font-size: 0.75rem; }
+        .sidebar-link i { width: 16px; font-size: 0.8rem; }
     }
     
     @media (max-width: 480px) {
-        .sidebar {
-            width: 100%;
-            max-width: 300px;
-        }
-        .sidebar-toggle-float {
-            width: 32px;
-            height: 32px;
-            font-size: 0.75rem;
-            top: 10px;
-            left: 10px;
-        }
-        .sidebar-toggle-float .toggle-icon {
-            font-size: 0.75rem;
-        }
-        .sidebar-brand {
-            padding: 8px 10px 8px;
-        }
-        .sidebar-brand .logo {
-            width: 28px;
-            height: 28px;
-        }
-        .sidebar-brand .brand-text {
-            font-size: 0.75rem;
-        }
-        .sidebar-link {
-            padding: 4px 8px;
-            font-size: 0.7rem;
-            gap: 6px;
-        }
-        .sidebar-link i {
-            width: 14px;
-            font-size: 0.75rem;
-        }
-        .sidebar-link .badge {
-            font-size: 0.55rem;
-            padding: 1px 6px;
-            min-width: 16px;
-        }
-        .sidebar-nav .nav-label {
-            font-size: 0.45rem;
-        }
-        .sidebar-status .status-text {
-            font-size: 0.55rem;
-        }
+        .sidebar { width: 100%; max-width: 300px; }
+        .sidebar-toggle-float { width: 32px; height: 32px; font-size: 0.75rem; top: 10px; left: 10px; }
+        .sidebar-toggle-float .toggle-icon { font-size: 0.75rem; }
+        .sidebar-brand { padding: 8px 10px 8px; }
+        .sidebar-brand .logo { width: 28px; height: 28px; }
+        .sidebar-brand .brand-text { font-size: 0.75rem; }
+        .sidebar-link { padding: 4px 8px; font-size: 0.7rem; gap: 6px; }
+        .sidebar-link i { width: 14px; font-size: 0.75rem; }
+        .sidebar-link .badge { font-size: 0.55rem; padding: 1px 6px; min-width: 16px; }
+        .sidebar-nav .nav-label { font-size: 0.45rem; }
+        .sidebar-status .status-text { font-size: 0.55rem; }
     }
     
     @media print {
-        .sidebar {
-            display: none !important;
-        }
-        #sidebarOverlay {
-            display: none !important;
-        }
-        .sidebar-toggle-float {
-            display: none !important;
-        }
+        .sidebar { display: none !important; }
+        #sidebarOverlay { display: none !important; }
+        .sidebar-toggle-float { display: none !important; }
     }
     
-    /* ================================================================
-       UTILITY
-       ================================================================ */
     .flex { display: flex; }
     .items-center { align-items: center; }
     .gap-2 { gap: 6px; }
@@ -931,26 +714,14 @@ $initial_data = [
     .truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 </style>
 
-<!-- ================================================================ -->
-<!-- FLOATING TOGGLE BUTTON -->
-<!-- ================================================================ -->
 <button class="sidebar-toggle-float" id="sidebarToggleFloat" aria-label="Toggle Sidebar">
     <i class="fas fa-bars toggle-icon" id="toggleFloatIcon"></i>
 </button>
 
-<!-- ================================================================ -->
-<!-- SIDEBAR OVERLAY -->
-<!-- ================================================================ -->
 <div id="sidebarOverlay"></div>
 
-<!-- ================================================================ -->
-<!-- SIDEBAR -->
-<!-- ================================================================ -->
 <aside class="sidebar hidden" id="sidebar" role="navigation" aria-label="Pharmacy Sidebar">
     
-    <!-- ================================================================ -->
-    <!-- BRAND -->
-    <!-- ================================================================ -->
     <div class="sidebar-brand">
         <div class="flex items-center gap-3">
             <img src="<?= $site_logo_path ?>" 
@@ -967,9 +738,6 @@ $initial_data = [
         </div>
     </div>
     
-    <!-- ================================================================ -->
-    <!-- NAVIGATION -->
-    <!-- ================================================================ -->
     <nav class="sidebar-nav" id="sidebarNav">
         
         <div class="nav-label"><span class="label-icon">📋</span> Pharmacy</div>
@@ -1007,7 +775,7 @@ $initial_data = [
             <span class="link-text">Inventory</span>
         </a>
         
-        <a href="/dispensary_system/frontend/pages/pharmacy/low_stock.php" class="sidebar-link <?= isActive('low_stock.php') ?>" id="sidebarLowStockLink">
+        <a href="/dispensary_system/frontend/pages/pharmacy/low_stock.php" class="sidebar-link <?= isActive('low_stock.php') ?>" id="sidebarLowStockLink" title="Low Stock: <?= $low_stock_only ?> low + <?= $out_of_stock_sidebar ?> out = <?= $low_stock_count ?> total">
             <i class="fas fa-exclamation-triangle"></i>
             <span class="link-text">Low Stock</span>
             <span class="badge <?= $low_stock_count > 0 ? 'danger' : '' ?>" id="sidebarLowStockBadge"><?= $low_stock_count ?></span>
@@ -1019,9 +787,6 @@ $initial_data = [
             <span class="badge <?= $expired_count > 0 ? 'red' : '' ?>" id="sidebarExpiredBadge"><?= $expired_count ?></span>
         </a>
         
-        <!-- ============================================================ -->
-        <!-- ✅ DAILY ACTIVITIES - CHINI YA EXPIRED STOCK -->
-        <!-- ============================================================ -->
         <a href="/dispensary_system/frontend/pages/pharmacy/daily_activities.php" class="sidebar-link <?= isActive('daily_activities.php') ?>">
             <i class="fas fa-tasks"></i>
             <span class="link-text">Daily Activities</span>
@@ -1051,9 +816,6 @@ $initial_data = [
         
     </nav>
     
-    <!-- ================================================================ -->
-    <!-- ✅ STATUS FOOTER - ONLINE/OFFLINE FROM DB -->
-    <!-- ================================================================ -->
     <div class="sidebar-status" id="sidebarStatusFooter">
         <span class="status-dot <?= $user_is_online ? 'online' : 'offline' ?>" id="sidebarFooterDot"></span>
         <span class="status-text <?= $user_is_online ? 'online' : 'offline' ?>" id="sidebarFooterText">
@@ -1067,13 +829,7 @@ $initial_data = [
     </div>
 </aside>
 
-<!-- ================================================================ -->
-<!-- JAVASCRIPT - SIDEBAR TOGGLE + AJAX -->
-<!-- ================================================================ -->
 <script>
-    // ================================================================
-    // SIDEBAR TOGGLE - SMOOTH SLIDE TRANSITION (SAME AS LAB)
-    // ================================================================
     (function() {
         var sidebar = document.getElementById('sidebar');
         var toggleBtn = document.getElementById('sidebarToggleFloat');
@@ -1085,8 +841,6 @@ $initial_data = [
             console.warn('⚠️ Sidebar or toggle button not found');
             return;
         }
-        
-        console.log('✅ Pharmacy Sidebar toggle initialized');
         
         if (!overlay) {
             overlay = document.createElement('div');
@@ -1108,61 +862,37 @@ $initial_data = [
         function openSidebar() {
             sidebar.classList.remove('hidden');
             sidebar.classList.add('visible');
-            
-            if (overlay) {
-                overlay.style.display = 'block';
-                overlay.classList.add('active');
-            }
+            if (overlay) { overlay.style.display = 'block'; overlay.classList.add('active'); }
             document.body.style.overflow = 'hidden';
-            
-            if (toggleIcon) {
-                toggleIcon.className = 'fas fa-times toggle-icon';
-            }
-            
+            if (toggleIcon) toggleIcon.className = 'fas fa-times toggle-icon';
             updateToggleButton(false);
-            
             if (toggleBtn) {
                 toggleBtn.style.background = '#DC2626';
                 toggleBtn.style.boxShadow = '0 4px 16px rgba(220, 38, 38, 0.4)';
             }
-            console.log('🔓 Sidebar opened');
         }
         
         function closeSidebar() {
             sidebar.classList.add('hidden');
             sidebar.classList.remove('visible');
-            
-            if (overlay) {
-                overlay.style.display = 'none';
-                overlay.classList.remove('active');
-            }
+            if (overlay) { overlay.style.display = 'none'; overlay.classList.remove('active'); }
             document.body.style.overflow = '';
-            
-            if (toggleIcon) {
-                toggleIcon.className = 'fas fa-bars toggle-icon';
-            }
-            
+            if (toggleIcon) toggleIcon.className = 'fas fa-bars toggle-icon';
             updateToggleButton(true);
-            
             if (toggleBtn) {
                 toggleBtn.style.background = '';
                 toggleBtn.style.boxShadow = '';
             }
-            console.log('🔒 Sidebar closed');
         }
         
         function toggleSidebar() {
-            if (sidebar.classList.contains('hidden')) {
-                openSidebar();
-            } else {
-                closeSidebar();
-            }
+            if (sidebar.classList.contains('hidden')) openSidebar();
+            else closeSidebar();
         }
         
         toggleBtn.addEventListener('click', function(e) {
             e.preventDefault();
             e.stopPropagation();
-            console.log('🔘 Toggle button clicked!');
             toggleSidebar();
         });
         
@@ -1176,29 +906,20 @@ $initial_data = [
         
         if (overlay) {
             overlay.addEventListener('click', function(e) {
-                if (e.target === overlay) {
-                    closeSidebar();
-                }
+                if (e.target === overlay) closeSidebar();
             });
         }
         
         document.addEventListener('keydown', function(e) {
-            if (e.key === 'Escape' && !sidebar.classList.contains('hidden')) {
-                closeSidebar();
-            }
+            if (e.key === 'Escape' && !sidebar.classList.contains('hidden')) closeSidebar();
         });
         
         window.addEventListener('resize', function() {
             if (window.innerWidth > 1024) {
                 sidebar.classList.remove('hidden');
                 sidebar.classList.add('visible');
-                if (overlay) {
-                    overlay.style.display = 'none';
-                    overlay.classList.remove('active');
-                }
-                if (toggleIcon) {
-                    toggleIcon.className = 'fas fa-times toggle-icon';
-                }
+                if (overlay) { overlay.style.display = 'none'; overlay.classList.remove('active'); }
+                if (toggleIcon) toggleIcon.className = 'fas fa-times toggle-icon';
                 updateToggleButton(false);
             } else {
                 if (!sidebar.classList.contains('hidden') && !sidebar.classList.contains('visible')) {
@@ -1210,26 +931,16 @@ $initial_data = [
         if (window.innerWidth > 1024) {
             sidebar.classList.remove('hidden');
             sidebar.classList.add('visible');
-            if (toggleIcon) {
-                toggleIcon.className = 'fas fa-times toggle-icon';
-            }
+            if (toggleIcon) toggleIcon.className = 'fas fa-times toggle-icon';
             updateToggleButton(false);
         } else {
             sidebar.classList.add('hidden');
             sidebar.classList.remove('visible');
-            if (toggleIcon) {
-                toggleIcon.className = 'fas fa-bars toggle-icon';
-            }
+            if (toggleIcon) toggleIcon.className = 'fas fa-bars toggle-icon';
             updateToggleButton(true);
         }
-        
-        console.log('✅ Pharmacy Sidebar toggle ready');
-        console.log('📱 State:', sidebar.classList.contains('hidden') ? 'HIDDEN' : 'VISIBLE');
     })();
 
-    // ================================================================
-    // CONFIGURATION
-    // ================================================================
     var SIDEBAR_CONFIG = {
         AJAX_URL: '/dispensary_system/backend/api/pharmacy_sidebar_ajax.php',
         CHECK_INTERVAL: 2000,
@@ -1239,9 +950,6 @@ $initial_data = [
         INITIAL_HASH: '<?= $initial_hash ?>'
     };
     
-    // ================================================================
-    // STATE
-    // ================================================================
     var sidebarState = {
         dataHash: SIDEBAR_CONFIG.INITIAL_HASH,
         isUpdating: false,
@@ -1252,40 +960,26 @@ $initial_data = [
         changeCount: 0
     };
     
-    // ================================================================
-    // ✅ UPDATE USER ONLINE/OFFLINE STATUS (FROM DB)
-    // ================================================================
     function updateUserStatus(data) {
         if (!data) return;
-        
         var footerDot = document.getElementById('sidebarFooterDot');
         var footerText = document.getElementById('sidebarFooterText');
-        
         var isOnline = false;
-        if (data.is_online !== undefined) {
-            isOnline = (data.is_online == 1);
-        } else if (data.online_status !== undefined) {
-            isOnline = (data.online_status === 'online');
-        }
+        if (data.is_online !== undefined) isOnline = (data.is_online == 1);
+        else if (data.online_status !== undefined) isOnline = (data.online_status === 'online');
         
-        if (footerDot) {
-            footerDot.className = 'status-dot ' + (isOnline ? 'online' : 'offline');
-        }
+        if (footerDot) footerDot.className = 'status-dot ' + (isOnline ? 'online' : 'offline');
         if (footerText) {
             footerText.className = 'status-text ' + (isOnline ? 'online' : 'offline');
             footerText.textContent = isOnline ? 'Online' : 'Offline';
         }
     }
     
-    // ================================================================
-    // UPDATE SIDEBAR BADGES
-    // ================================================================
     function updateSidebarBadges(data) {
         if (!data) return false;
-        
         var hasChanges = false;
         
-        // 1. Pending Prescriptions
+        // Pending
         var pendingBadge = document.getElementById('sidebarPendingBadge');
         if (pendingBadge && data.pending_prescriptions !== undefined) {
             var oldVal = pendingBadge.textContent;
@@ -1297,11 +991,10 @@ $initial_data = [
                 pendingBadge.classList.remove('badge-update');
                 void pendingBadge.offsetWidth;
                 pendingBadge.classList.add('badge-update');
-                console.log('🔄 Pending: ' + oldVal + ' → ' + newVal);
             }
         }
         
-        // 2. Low Stock
+        // ✅ Low Stock
         var lowStockBadge = document.getElementById('sidebarLowStockBadge');
         if (lowStockBadge && data.low_stock !== undefined) {
             var oldVal = lowStockBadge.textContent;
@@ -1313,11 +1006,10 @@ $initial_data = [
                 lowStockBadge.classList.remove('badge-update');
                 void lowStockBadge.offsetWidth;
                 lowStockBadge.classList.add('badge-update');
-                console.log('🔄 Low Stock: ' + oldVal + ' → ' + newVal);
             }
         }
         
-        // 3. Expired
+        // Expired
         var expiredBadge = document.getElementById('sidebarExpiredBadge');
         if (expiredBadge && data.expired !== undefined) {
             var oldVal = expiredBadge.textContent;
@@ -1329,11 +1021,10 @@ $initial_data = [
                 expiredBadge.classList.remove('badge-update');
                 void expiredBadge.offsetWidth;
                 expiredBadge.classList.add('badge-update');
-                console.log('🔄 Expired: ' + oldVal + ' → ' + newVal);
             }
         }
         
-        // 4. Total Prescriptions
+        // Total Prescriptions
         var totalPrescBadge = document.getElementById('sidebarTotalPrescriptionsBadge');
         if (totalPrescBadge && data.total_prescriptions !== undefined) {
             var oldVal = totalPrescBadge.textContent;
@@ -1345,11 +1036,10 @@ $initial_data = [
                 totalPrescBadge.classList.remove('badge-update');
                 void totalPrescBadge.offsetWidth;
                 totalPrescBadge.classList.add('badge-update');
-                console.log('🔄 Total Prescriptions: ' + oldVal + ' → ' + newVal);
             }
         }
         
-        // ✅ 5. Daily Activities
+        // Daily Activities
         var daBadge = document.getElementById('dailyActivitiesBadge');
         if (daBadge && data.daily_activities !== undefined) {
             var oldVal = daBadge.textContent;
@@ -1378,23 +1068,16 @@ $initial_data = [
             }
         }
         
-        // ✅ UPDATE ONLINE/OFFLINE STATUS
         updateUserStatus(data);
         
-        // Update timestamp
         var timeEl = document.getElementById('sidebarUpdateTime');
         if (timeEl) {
             var now = new Date();
-            var timeStr = now.toLocaleTimeString('en-US', {
-                hour: '2-digit', minute: '2-digit', second: '2-digit'
-            });
+            var timeStr = now.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
             var newHtml = '<span class="sidebar-live-indicator"><span class="dot"></span> Live ' + timeStr;
-            if (timeEl.innerHTML !== newHtml) {
-                timeEl.innerHTML = newHtml;
-            }
+            if (timeEl.innerHTML !== newHtml) timeEl.innerHTML = newHtml;
         }
         
-        // Flash sidebar if data changed
         if (hasChanges) {
             var sidebarEl = document.getElementById('sidebar');
             if (sidebarEl) {
@@ -1403,15 +1086,11 @@ $initial_data = [
                 sidebarEl.classList.add('sidebar-data-flash');
             }
             sidebarState.changeCount++;
-            console.log('📊 Sidebar updated: ' + sidebarState.changeCount + ' changes');
         }
         
         return hasChanges;
     }
 
-    // ================================================================
-    // FETCH SIDEBAR DATA - DIRECT AJAX
-    // ================================================================
     function fetchSidebarData(forceUpdate) {
         if (sidebarState.isUpdating && !forceUpdate) return;
         if (!SIDEBAR_CONFIG.BRANCH_ID) return;
@@ -1422,11 +1101,7 @@ $initial_data = [
         formData.append('branch_id', SIDEBAR_CONFIG.BRANCH_ID);
         formData.append('user_id', SIDEBAR_CONFIG.USER_ID);
         formData.append('hash', sidebarState.dataHash);
-        if (forceUpdate) {
-            formData.append('force_update', '1');
-        }
-        
-        console.log('📡 Fetching sidebar data via AJAX... (force: ' + (forceUpdate ? 'YES' : 'NO') + ')');
+        if (forceUpdate) formData.append('force_update', '1');
         
         fetch(SIDEBAR_CONFIG.AJAX_URL, {
             method: 'POST',
@@ -1434,17 +1109,13 @@ $initial_data = [
             credentials: 'same-origin'
         })
         .then(function(response) {
-            if (!response.ok) {
-                throw new Error('Network response was not ok: ' + response.status);
-            }
+            if (!response.ok) throw new Error('Network response was not ok: ' + response.status);
             return response.json();
         })
         .then(function(data) {
             sidebarState.isUpdating = false;
             
             if (data.success) {
-                console.log('📥 AJAX Response: has_changed=' + data.has_changed);
-                
                 if (data.has_changed && data.data) {
                     updateSidebarBadges(data.data);
                     sidebarState.dataHash = data.hash;
@@ -1452,36 +1123,23 @@ $initial_data = [
                     sidebarState.lastUpdate = new Date();
                     
                     var event = new CustomEvent('sidebarDataUpdated', {
-                        detail: {
-                            data: data.data,
-                            summary: data.summary,
-                            timestamp: data.timestamp
-                        }
+                        detail: { data: data.data, summary: data.summary, timestamp: data.timestamp }
                     });
                     document.dispatchEvent(event);
-                    
-                    console.log('✅ Sidebar data updated at:', sidebarState.lastUpdate.toLocaleTimeString());
-                    
                 } else if (data.has_changed === false) {
                     var timeEl = document.getElementById('sidebarUpdateTime');
                     if (timeEl) {
                         var now = new Date();
-                        var timeStr = now.toLocaleTimeString('en-US', {
-                            hour: '2-digit', minute: '2-digit', second: '2-digit'
-                        });
+                        var timeStr = now.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
                         var newHtml = '<span class="sidebar-live-indicator"><span class="dot"></span> Live ' + timeStr;
-                        if (timeEl.innerHTML !== newHtml) {
-                            timeEl.innerHTML = newHtml;
-                        }
+                        if (timeEl.innerHTML !== newHtml) timeEl.innerHTML = newHtml;
                     }
                     sidebarState.hasInitialData = true;
                 }
                 
-                // ✅ Ensure status reflects from AJAX data
                 if (data.data && data.data.is_online !== undefined) {
                     updateUserStatus(data.data);
                 }
-                
             } else {
                 if (data.message && data.message.includes('Unauthorized')) {
                     window.location.href = '/dispensary_system/frontend/pages/login.php';
@@ -1491,54 +1149,28 @@ $initial_data = [
         })
         .catch(function(error) {
             sidebarState.isUpdating = false;
-            // ✅ V12 FIX: HAIBADILISHI STATUS KWA KOSA LA NETWORK
-            // Status inabaki kama ilivyo (Online au Offline)
             console.warn('❌ Sidebar AJAX error (status unchanged):', error.message);
         });
     }
 
-    // ================================================================
-    // START AUTO-UPDATE
-    // ================================================================
     function startSidebarAutoUpdate() {
-        if (sidebarState.updateInterval) {
-            clearInterval(sidebarState.updateInterval);
-        }
-        if (sidebarState.forceInterval) {
-            clearInterval(sidebarState.forceInterval);
-        }
+        if (sidebarState.updateInterval) clearInterval(sidebarState.updateInterval);
+        if (sidebarState.forceInterval) clearInterval(sidebarState.forceInterval);
         
-        setTimeout(function() {
-            fetchSidebarData(true);
-        }, 500);
+        setTimeout(function() { fetchSidebarData(true); }, 500);
         
         sidebarState.updateInterval = setInterval(function() {
-            if (!sidebarState.isUpdating) {
-                fetchSidebarData(false);
-            }
+            if (!sidebarState.isUpdating) fetchSidebarData(false);
         }, SIDEBAR_CONFIG.CHECK_INTERVAL);
         
         sidebarState.forceInterval = setInterval(function() {
-            if (!sidebarState.isUpdating && sidebarState.hasInitialData) {
-                fetchSidebarData(true);
-            }
+            if (!sidebarState.isUpdating && sidebarState.hasInitialData) fetchSidebarData(true);
         }, SIDEBAR_CONFIG.FORCE_INTERVAL);
-        
-        console.log('🔄 Sidebar auto-update started (check: ' + 
-            SIDEBAR_CONFIG.CHECK_INTERVAL/1000 + 's, force: ' + 
-            SIDEBAR_CONFIG.FORCE_INTERVAL/1000 + 's)');
     }
 
     function stopSidebarAutoUpdate() {
-        if (sidebarState.updateInterval) {
-            clearInterval(sidebarState.updateInterval);
-            sidebarState.updateInterval = null;
-        }
-        if (sidebarState.forceInterval) {
-            clearInterval(sidebarState.forceInterval);
-            sidebarState.forceInterval = null;
-        }
-        console.log('🔄 Sidebar auto-update stopped');
+        if (sidebarState.updateInterval) { clearInterval(sidebarState.updateInterval); sidebarState.updateInterval = null; }
+        if (sidebarState.forceInterval) { clearInterval(sidebarState.forceInterval); sidebarState.forceInterval = null; }
     }
 
     function refreshSidebarData() {
@@ -1558,34 +1190,21 @@ $initial_data = [
             stopSidebarAutoUpdate();
         } else {
             startSidebarAutoUpdate();
-            setTimeout(function() {
-                fetchSidebarData(true);
-            }, 500);
+            setTimeout(function() { fetchSidebarData(true); }, 500);
         }
     });
 
     document.addEventListener('DOMContentLoaded', function() {
-        setTimeout(function() {
-            startSidebarAutoUpdate();
-        }, 1500);
+        setTimeout(function() { startSidebarAutoUpdate(); }, 1500);
     });
 
-    console.log('%c💊 Braick Dispensary - Pharmacy Sidebar V12 (FIXED)', 
+    console.log('%c💊 Braick - Pharmacy Sidebar V13 (Low Stock Fixed)', 
         'font-size:16px; font-weight:bold; color:#0B5ED7;');
-    console.log('%c👤 User: <?= htmlspecialchars($user_full_name) ?>', 
-        'font-size:13px; color:#059669;');
+    console.log('%c👤 User: <?= htmlspecialchars($user_full_name) ?>', 'font-size:13px; color:#059669;');
     console.log('%c🟢 Status: <?= $user_is_online ? "ONLINE" : "OFFLINE" ?>', 
         'font-size:13px; color:<?= $user_is_online ? "#34D399" : "#94A3B8" ?>; font-weight:bold;');
-    console.log('%c🏢 Branch: <?= htmlspecialchars($user_branch_name) ?>', 
-        'font-size:13px; color:#6EA8FE;');
-    console.log('%c📊 Pending: <?= $pending_prescriptions ?> | Low Stock: <?= $low_stock_count ?> | Expired: <?= $expired_count ?>', 
-        'font-size:13px; color:#F59E0B;');
-    console.log('%c📅 Daily Activities: <?= $daily_activities_count ?> (Today: <?= $today_daily_activities ?>)', 
-        'font-size:13px; color:#10B981;');
-    console.log('%c✅ V12 FIXED: Heartbeat ina-update last_online kila page load', 
-        'font-size:13px; color:#34D399; font-weight:bold;');
-    console.log('%c✅ V12 FIXED: Status haiwi "Offline" kwa network error', 
-        'font-size:13px; color:#34D399; font-weight:bold;');
-    console.log('%c✅ Auto-Update: Every 2s (only if data changed)', 
-        'font-size:13px; color:#34D399;');
+    console.log('%c🏢 Branch: <?= htmlspecialchars($user_branch_name) ?>', 'font-size:13px; color:#6EA8FE;');
+    console.log('%c📊 Low Stock: <?= $low_stock_count ?> (low=<?= $low_stock_only ?>, out=<?= $out_of_stock_sidebar ?>) | Expired: <?= $expired_count ?>', 'font-size:13px; color:#F59E0B;');
+    console.log('%c✅ V13: Low Stock Badge = Low + Out (sawa na low_stock.php card ya kwanza)', 'font-size:13px; color:#34D399; font-weight:bold;');
+    console.log('%c✅ Auto-Update: Every 2s (only if data changed)', 'font-size:13px; color:#34D399;');
 </script>

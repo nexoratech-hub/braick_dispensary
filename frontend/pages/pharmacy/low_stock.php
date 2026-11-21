@@ -1,13 +1,12 @@
 <?php
 // ================================================================
 // FILE: frontend/pages/pharmacy/low_stock.php
-// PHARMACY - LOW STOCK & OUT OF STOCK REPORT V10.1
-// ✅ V10.1: LOW STOCK = Total Qty (batches zote) ≤ JUMLA ya reorder_levels za batches zenye stock
-// ✅ V10.1: GROUP BY medication_name (batches zote zinahesabiwa kwa jumla)
-// ✅ V10.1: Zero-qty batches hazionekani kwenye hesabu
-// ✅ V10.1: Batches zote zilizo na stock zinaonyeshwa kwenye table
-// USING NEW DATABASE: dispensary_db
-// WITH SHARED HEADER & AUTO-DISMISS MESSAGE
+// PHARMACY - LOW STOCK & OUT OF STOCK REPORT V14
+// ✅ V14: CARD MOJA TU ya Low Stock (inajumuisha low + out = 115)
+// ✅ V14: Ondoa card ya "Total Low Stock" na "Low Stock" tofauti
+// ✅ V13: Low stock = total_qty ≤ reorder_level MOJA (batch ya kwanza yenye qty > 0)
+// ✅ V12: Reorder level MOJA TU (sio jumla)
+// ✅ V11: GROUP BY medication_name
 // BRAICK DISPENSARY
 // ================================================================
 
@@ -38,11 +37,35 @@ try {
 // ================================================================
 // GET FILTERS
 // ================================================================
-$filter = isset($_GET['filter']) ? $_GET['filter'] : 'all'; // all, low, out
+$filter = isset($_GET['filter']) ? $_GET['filter'] : 'all';
 $search = isset($_GET['search']) ? trim($_GET['search']) : '';
 
 // ================================================================
-// ✅ V10.1: GROUP BY MEDICATION NAME - Hesabu batches zote kwa jumla
+// HELPER - Pata reorder_level_single kwa dawa
+// ================================================================
+function getReorderLevelSingle($db, $medication_name, $branch_id) {
+    try {
+        $stmt = $db->prepare("
+            SELECT reorder_level 
+            FROM medications_inventory 
+            WHERE medication_name = ? 
+              AND branch_id = ?
+              AND quantity > 0 
+              AND status = 'active'
+              AND (expiry_date IS NULL OR expiry_date >= CURDATE() OR expiry_date = '0000-00-00')
+            ORDER BY id ASC 
+            LIMIT 1
+        ");
+        $stmt->execute([$medication_name, $branch_id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        return $row ? (int)$row['reorder_level'] : 0;
+    } catch (Exception $e) {
+        return 0;
+    }
+}
+
+// ================================================================
+// MAIN QUERY
 // ================================================================
 $query = "
     SELECT 
@@ -52,7 +75,8 @@ $query = "
         m.unit,
         m.branch_id,
         SUM(CASE WHEN m.status = 'active' AND (m.expiry_date IS NULL OR m.expiry_date >= CURDATE() OR m.expiry_date = '0000-00-00') THEN m.quantity ELSE 0 END) as total_quantity,
-        MIN(m.reorder_level) as reorder_level,
+        MIN(m.reorder_level) as reorder_level_min,
+        MAX(m.reorder_level) as reorder_level_max,
         MIN(m.selling_price) as selling_price,
         MIN(m.unit_cost) as unit_cost,
         MIN(m.supplier) as supplier,
@@ -62,9 +86,8 @@ $query = "
         GROUP_CONCAT(CASE WHEN m.quantity > 0 THEN m.quantity END ORDER BY m.expiry_date ASC, m.id ASC SEPARATOR '|') as batch_quantities,
         GROUP_CONCAT(CASE WHEN m.quantity > 0 THEN m.expiry_date END ORDER BY m.expiry_date ASC, m.id ASC SEPARATOR '|') as batch_expiries,
         GROUP_CONCAT(CASE WHEN m.quantity > 0 THEN m.status END ORDER BY m.expiry_date ASC, m.id ASC SEPARATOR '|') as batch_statuses,
-        GROUP_CONCAT(CASE WHEN m.quantity > 0 THEN m.reorder_level END ORDER BY m.expiry_date ASC, m.id ASC SEPARATOR '|') as batch_reorder_levels,
+        GROUP_CONCAT(CASE WHEN m.quantity > 0 THEN m.reorder_level END ORDER BY m.id ASC SEPARATOR '|') as batch_reorder_levels,
         GROUP_CONCAT(CASE WHEN m.quantity > 0 THEN m.supplier END ORDER BY m.expiry_date ASC, m.id ASC SEPARATOR '|') as batch_suppliers,
-        GROUP_CONCAT(CASE WHEN m.quantity > 0 THEN m.batch_number END ORDER BY m.expiry_date ASC, m.id ASC SEPARATOR '|') as batch_numbers_all,
         MIN(DATEDIFF(CASE WHEN m.expiry_date = '0000-00-00' THEN NULL ELSE m.expiry_date END, CURDATE())) as days_remaining,
         CASE 
             WHEN SUM(CASE WHEN m.status = 'active' AND (m.expiry_date IS NULL OR m.expiry_date >= CURDATE() OR m.expiry_date = '0000-00-00') THEN 1 ELSE 0 END) > 0 
@@ -77,10 +100,8 @@ $query = "
 
 $params = [$user_branch_id];
 
-// Only show active medicines (kama zina active batch)
 $query .= " AND m.status = 'active'";
 
-// Search filter
 if (!empty($search)) {
     $query .= " AND m.medication_name LIKE ?";
     $params[] = "%$search%";
@@ -88,35 +109,35 @@ if (!empty($search)) {
 
 $query .= " GROUP BY m.medication_name, m.unit, m.branch_id";
 
-// ✅ V10.1: HAVING inatumia JUMLA ya reorder_levels za batches zenye stock
+// HAVING
 $having_parts = [];
-$having_params = [];
 
 if ($filter === 'low') {
-    // Low stock: total_qty > 0 AND total_qty <= total_reorder
     $having_parts[] = "total_quantity > 0 AND total_quantity <= (
-        SELECT COALESCE(SUM(m2.reorder_level), 0) 
+        SELECT COALESCE(m2.reorder_level, 0)
         FROM medications_inventory m2 
         WHERE m2.medication_name = m.medication_name 
           AND m2.branch_id = m.branch_id
           AND m2.quantity > 0 
           AND m2.status = 'active'
           AND (m2.expiry_date IS NULL OR m2.expiry_date >= CURDATE() OR m2.expiry_date = '0000-00-00')
+        ORDER BY m2.id ASC 
+        LIMIT 1
     )";
 } elseif ($filter === 'out') {
-    // Out of stock: total_qty = 0
     $having_parts[] = "total_quantity = 0 AND computed_status = 'active'";
 } else {
-    // All: low OR out
     $having_parts[] = "(total_quantity = 0 AND computed_status = 'active') OR (
         total_quantity > 0 AND total_quantity <= (
-            SELECT COALESCE(SUM(m2.reorder_level), 0) 
+            SELECT COALESCE(m2.reorder_level, 0)
             FROM medications_inventory m2 
             WHERE m2.medication_name = m.medication_name 
               AND m2.branch_id = m.branch_id
               AND m2.quantity > 0 
               AND m2.status = 'active'
               AND (m2.expiry_date IS NULL OR m2.expiry_date >= CURDATE() OR m2.expiry_date = '0000-00-00')
+            ORDER BY m2.id ASC 
+            LIMIT 1
         )
     )";
 }
@@ -125,7 +146,6 @@ if (!empty($having_parts)) {
     $query .= " HAVING " . implode(' AND ', $having_parts);
 }
 
-// Sort by expiry date first (expiring soon at top)
 $query .= " ORDER BY 
     CASE 
         WHEN expiry_date IS NULL THEN 2
@@ -142,7 +162,9 @@ $stmt = $db->prepare($query);
 $stmt->execute($params);
 $medicines = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
-// ✅ V10.1: Kokotoa total_reorder_level kwa kila item (kwa display)
+// ================================================================
+// REORDER LEVEL MOJA TU
+// ================================================================
 foreach ($medicines as &$med) {
     $batch_ids = !empty($med['batch_ids']) ? explode(',', $med['batch_ids']) : [];
     $batch_quantities = !empty($med['batch_quantities']) ? explode('|', $med['batch_quantities']) : [];
@@ -150,11 +172,12 @@ foreach ($medicines as &$med) {
     $batch_expiries = !empty($med['batch_expiries']) ? explode('|', $med['batch_expiries']) : [];
     $batch_reorder_levels = !empty($med['batch_reorder_levels']) ? explode('|', $med['batch_reorder_levels']) : [];
     
-    $total_reorder_with_stock = 0;
+    $reorder_level_single = 0;
     $active_batch_count = 0;
     $current_batch_qty = 0;
     $first_batch_id = null;
     $found_current = false;
+    $found_reorder = false;
     
     foreach ($batch_ids as $idx => $bid) {
         $qty = (int)($batch_quantities[$idx] ?? 0);
@@ -166,8 +189,13 @@ foreach ($medicines as &$med) {
         $is_valid = ($qty > 0 && $status === 'active' && !$is_expired);
         
         if ($is_valid) {
-            $total_reorder_with_stock += $reorder;
             $active_batch_count++;
+            
+            if (!$found_reorder && $reorder > 0) {
+                $reorder_level_single = $reorder;
+                $found_reorder = true;
+            }
+            
             if (!$found_current) {
                 $current_batch_qty = $qty;
                 $first_batch_id = (int)trim($bid);
@@ -176,7 +204,11 @@ foreach ($medicines as &$med) {
         }
     }
     
-    $med['total_reorder_level'] = $total_reorder_with_stock;
+    if ($reorder_level_single == 0) {
+        $reorder_level_single = (int)($med['reorder_level_min'] ?? 0);
+    }
+    
+    $med['total_reorder_level'] = $reorder_level_single;
     $med['active_batch_count'] = $active_batch_count;
     $med['current_batch_qty'] = $current_batch_qty;
     $med['first_batch_id'] = $first_batch_id;
@@ -184,19 +216,24 @@ foreach ($medicines as &$med) {
 unset($med);
 
 // ================================================================
-// ✅ V10.1: STATISTICS - Hesabu kutoka grouped data
+// STATISTICS
 // ================================================================
-
-// Get ALL medicines grouped (bila filter) ili kuhesabu stats sahihi
 $stats_query = "
     SELECT 
         m.medication_name,
         m.branch_id,
         SUM(CASE WHEN m.status = 'active' AND (m.expiry_date IS NULL OR m.expiry_date >= CURDATE() OR m.expiry_date = '0000-00-00') THEN m.quantity ELSE 0 END) as total_qty,
-        GROUP_CONCAT(m.quantity SEPARATOR '|') as all_qtys,
-        GROUP_CONCAT(m.status SEPARATOR '|') as all_statuses,
-        GROUP_CONCAT(m.expiry_date SEPARATOR '|') as all_expiries,
-        GROUP_CONCAT(m.reorder_level SEPARATOR '|') as all_reorders
+        (
+            SELECT COALESCE(m2.reorder_level, 0)
+            FROM medications_inventory m2 
+            WHERE m2.medication_name = m.medication_name 
+              AND m2.branch_id = m.branch_id
+              AND m2.quantity > 0 
+              AND m2.status = 'active'
+              AND (m2.expiry_date IS NULL OR m2.expiry_date >= CURDATE() OR m2.expiry_date = '0000-00-00')
+            ORDER BY m2.id ASC 
+            LIMIT 1
+        ) as reorder_single
     FROM medications_inventory m
     WHERE m.branch_id = ? AND m.status = 'active'
     GROUP BY m.medication_name, m.branch_id
@@ -205,40 +242,25 @@ $stmt = $db->prepare($stats_query);
 $stmt->execute([$user_branch_id]);
 $all_groups = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
-$low_stock_count = 0;
-$out_of_stock_count = 0;
+$low_stock_only = 0;      // Low only (qty > 0)
+$out_of_stock_count = 0;  // Out only (qty = 0)
 
 foreach ($all_groups as $g) {
     $total_q = (int)($g['total_qty'] ?? 0);
+    $reorder_single = (int)($g['reorder_single'] ?? 0);
     
     if ($total_q <= 0) {
         $out_of_stock_count++;
         continue;
     }
     
-    $qtys_arr = !empty($g['all_qtys']) ? explode('|', $g['all_qtys']) : [];
-    $statuses_arr = !empty($g['all_statuses']) ? explode('|', $g['all_statuses']) : [];
-    $expiries_arr = !empty($g['all_expiries']) ? explode('|', $g['all_expiries']) : [];
-    $reorders_arr = !empty($g['all_reorders']) ? explode('|', $g['all_reorders']) : [];
-    
-    $total_reorder = 0;
-    foreach ($qtys_arr as $idx => $q) {
-        $q = (int)$q;
-        $st = $statuses_arr[$idx] ?? 'inactive';
-        $ex = $expiries_arr[$idx] ?? '';
-        $re = (int)($reorders_arr[$idx] ?? 0);
-        $is_exp = (!empty($ex) && $ex !== '0000-00-00' && strtotime($ex) < strtotime('today'));
-        if ($q > 0 && $st === 'active' && !$is_exp) {
-            $total_reorder += $re;
-        }
-    }
-    
-    if ($total_reorder > 0 && $total_q <= $total_reorder) {
-        $low_stock_count++;
+    if ($reorder_single > 0 && $total_q <= $reorder_single) {
+        $low_stock_only++;
     }
 }
 
-$total_low_stock = $low_stock_count + $out_of_stock_count;
+// ✅ V14: Total = low + out (inaonyeshwa kwenye card MOJA)
+$total_low_stock = $low_stock_only + $out_of_stock_count;
 
 // ================================================================
 // GET EXPIRING SOON COUNT
@@ -313,7 +335,8 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
     .page-header .btn-outline-light:hover { background: rgba(255,255,255,0.25); transform: translateY(-2px); box-shadow: 0 4px 16px rgba(0,0,0,0.15); }
     .page-header .badge-count { background: rgba(255,255,255,0.2); color: white; padding: 3px 14px; border-radius: 20px; font-size: 0.7rem; font-weight: 600; backdrop-filter: blur(4px); border: 1px solid rgba(255,255,255,0.1); }
     
-    .stats-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; margin-bottom: 24px; }
+    /* ✅ V14: Stats grid - 3 cards (Low Stock, Out of Stock, Expiring Soon) */
+    .stats-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin-bottom: 24px; }
     .stat-card { border-radius: 16px; padding: 18px 20px; border: none; transition: all 0.3s; color: white; text-decoration: none; display: flex; align-items: center; justify-content: space-between; cursor: pointer; min-height: 90px; box-shadow: 0 4px 15px rgba(0,0,0,0.1); }
     .stat-card:hover { transform: translateY(-4px); box-shadow: 0 8px 30px rgba(0,0,0,0.2); }
     .stat-card:active { transform: scale(0.97); }
@@ -326,6 +349,7 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
     .stat-card .stat-number { font-size: 1.8rem; font-weight: 700; color: white; line-height: 1.2; }
     .stat-card .stat-label { font-size: 0.75rem; color: rgba(255,255,255,0.85); font-weight: 500; margin-top: 2px; }
     .stat-card .stat-trend { font-size: 0.6rem; font-weight: 600; padding: 2px 10px; border-radius: 20px; background: rgba(255,255,255,0.15); color: white; display: inline-block; margin-top: 4px; }
+    .stat-card .stat-breakdown { font-size: 0.65rem; color: rgba(255,255,255,0.7); margin-top: 2px; font-weight: 500; }
     
     .card { background: var(--bg-card); border-radius: 16px; padding: 20px 24px; border: 2px solid var(--border-color); transition: all 0.3s ease; margin-bottom: 20px; }
     .card:hover { border-color: var(--primary); box-shadow: 0 4px 20px rgba(11, 94, 215, 0.06); }
@@ -437,7 +461,6 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
     .animate-fade-in-up:nth-child(1) { animation-delay: 0.05s; }
     .animate-fade-in-up:nth-child(2) { animation-delay: 0.1s; }
     .animate-fade-in-up:nth-child(3) { animation-delay: 0.15s; }
-    .animate-fade-in-up:nth-child(4) { animation-delay: 0.2s; }
     @keyframes fadeInUp { from { opacity: 0; transform: translateY(20px); } to { opacity: 1; transform: translateY(0); } }
     
     .grid { display: grid; gap: 16px; }
@@ -470,7 +493,7 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
     @media (max-width: 768px) {
         .page-header { padding: 16px 18px; }
         .page-header .page-title { font-size: 1.3rem; }
-        .stats-grid { grid-template-columns: repeat(2, 1fr); }
+        .stats-grid { grid-template-columns: 1fr 1fr; }
         .search-form { flex-direction: column; align-items: stretch; }
         .search-form input[type="text"] { min-width: 100%; }
         .filter-group { justify-content: center; }
@@ -483,7 +506,7 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
         .grid-cols-3 { grid-template-columns: 1fr 1fr; }
     }
     @media (max-width: 480px) {
-        .stats-grid { grid-template-columns: 1fr 1fr; }
+        .stats-grid { grid-template-columns: 1fr; }
         .stat-card .stat-number { font-size: 1.1rem; }
         .stat-card .stat-label { font-size: 0.6rem; }
         .stat-card .stat-icon { width: 30px; height: 30px; font-size: 0.8rem; }
@@ -523,25 +546,22 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
         </div>
     </div>
 
+    <!-- ✅ V14: STATS GRID - 3 CARDS TU -->
     <div class="stats-grid animate-fade-in-up">
+        <!-- Card 1: Low Stock (Low + Out combined) -->
         <a href="low_stock.php?filter=all" class="stat-card orange">
             <div>
-                <p class="stat-label">Total Low Stock</p>
-                <p class="stat-number"><?= number_format($total_low_stock) ?></p>
-                <span class="stat-trend"><i class="fas fa-warehouse"></i> Need attention</span>
-            </div>
-            <div class="stat-icon"><i class="fas fa-warehouse"></i></div>
-        </a>
-        
-        <a href="low_stock.php?filter=low" class="stat-card orange">
-            <div>
                 <p class="stat-label">Low Stock</p>
-                <p class="stat-number"><?= number_format($low_stock_count) ?></p>
-                <span class="stat-trend"><i class="fas fa-exclamation-triangle"></i> Total &le; Sum Reorder</span>
+                <p class="stat-number"><?= number_format($total_low_stock) ?></p>
+                <span class="stat-trend"><i class="fas fa-exclamation-triangle"></i> Need attention</span>
+                <div class="stat-breakdown">
+                    <?= $low_stock_only ?> low &middot; <?= $out_of_stock_count ?> out
+                </div>
             </div>
             <div class="stat-icon"><i class="fas fa-exclamation-triangle"></i></div>
         </a>
         
+        <!-- Card 2: Out of Stock -->
         <a href="low_stock.php?filter=out" class="stat-card red">
             <div>
                 <p class="stat-label">Out of Stock</p>
@@ -551,6 +571,7 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
             <div class="stat-icon"><i class="fas fa-times-circle"></i></div>
         </a>
         
+        <!-- Card 3: Expiring Soon -->
         <a href="low_stock.php?filter=all" class="stat-card purple">
             <div>
                 <p class="stat-label">Expiring Soon</p>
@@ -601,11 +622,6 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
                 <i class="fas fa-list title-orange mr-2"></i>
                 Medicines Needing Restock
                 <span class="result-count ml-2">(<strong><?= number_format(count($medicines)) ?></strong> record(s))</span>
-                <?php if ($expiring_soon_count > 0): ?>
-                <span class="ml-2 inline-flex bg-yellow-100 text-yellow-700 px-3 py-1 rounded-full text-xs border border-yellow-200 animate-pulse">
-                    <i class="fas fa-clock mr-1"></i> Expiring soon shown first
-                </span>
-                <?php endif; ?>
             </h3>
         </div>
         
@@ -618,7 +634,7 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
                             <th>Medicine Name</th>
                             <th>Category</th>
                             <th>Total Qty</th>
-                            <th>Reorder (Sum)</th>
+                            <th>Reorder Level</th>
                             <th>Status</th>
                             <th>Batches</th>
                             <th>Expiry (FIFO)</th>
@@ -633,7 +649,6 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
                             $total_qty = (int)($item['total_quantity'] ?? 0);
                             $total_reorder = (int)($item['total_reorder_level'] ?? 0);
                             
-                            // ✅ V10.1: Stock status = total_qty vs sum reorder
                             $stock_status = 'in-stock';
                             $stock_label = 'In Stock';
                             $stock_icon = 'fa-check-circle';
@@ -648,7 +663,6 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
                                 $stock_icon = 'fa-exclamation-triangle';
                             }
                             
-                            // Expiry status
                             $expiry_status = 'valid';
                             $days_remaining = '-';
                             $days_class = 'good';
@@ -675,7 +689,6 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
                                 }
                             }
                             
-                            // Batches display
                             $batch_numbers_arr = !empty($item['batch_numbers']) ? explode('|', $item['batch_numbers']) : [];
                             $batch_count = count($batch_numbers_arr);
                         ?>
@@ -692,7 +705,7 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
                                 </td>
                                 <td><?= htmlspecialchars($item['category'] ?? 'N/A') ?></td>
                                 <td>
-                                    <strong style="color: <?= $total_qty <= 0 ? 'var(--danger)' : 'var(--warning)' ?>;">
+                                    <strong style="color: <?= $total_qty <= 0 ? 'var(--danger)' : ($total_qty <= $total_reorder ? 'var(--warning)' : 'var(--success)') ?>;">
                                         <?= number_format($total_qty) ?>
                                     </strong>
                                     <?php if ($total_reorder > 0): ?>
@@ -705,10 +718,10 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
                                     <?php if ($total_reorder > 0): ?>
                                         <strong style="color: var(--primary);"><?= number_format($total_reorder) ?></strong>
                                         <span class="text-xs text-gray-400 block">
-                                            (<?= $item['active_batch_count'] ?> batch<?= $item['active_batch_count'] > 1 ? 'es' : '' ?>)
+                                            <i class="fas fa-lock"></i> Fixed (all batches)
                                         </span>
                                     <?php else: ?>
-                                        <?= $item['reorder_level'] ?>
+                                        <span class="text-xs text-gray-400">0</span>
                                     <?php endif; ?>
                                 </td>
                                 <td>
@@ -796,16 +809,6 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
                         });
                     ?>
                     <strong><?= count($expired_items) ?></strong> medicine(s) have expired.
-                    <?php if (count($expired_items) > 0): ?>
-                        <span class="block text-xs text-red-500 mt-1 font-semibold">⚠️ Should be removed from inventory!</span>
-                        <span class="block text-xs text-gray-400 mt-1">
-                            <?php 
-                                $names = array_slice(array_column($expired_items, 'medication_name'), 0, 5);
-                                echo implode(', ', $names);
-                                if (count($expired_items) > 5) echo ' and ' . (count($expired_items) - 5) . ' more';
-                            ?>
-                        </span>
-                    <?php endif; ?>
                 </p>
             </div>
             <div class="p-4 border rounded-lg" style="border-color: var(--border-color);">
@@ -819,15 +822,6 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
                         });
                     ?>
                     <strong><?= count($expiring_items) ?></strong> medicine(s) expiring within 30 days.
-                    <?php if (count($expiring_items) > 0): ?>
-                        <span class="block text-xs text-gray-400 mt-1">
-                            <?php 
-                                $names = array_slice(array_column($expiring_items, 'medication_name'), 0, 5);
-                                echo implode(', ', $names);
-                                if (count($expiring_items) > 5) echo ' and ' . (count($expiring_items) - 5) . ' more';
-                            ?>
-                        </span>
-                    <?php endif; ?>
                 </p>
             </div>
             <div class="p-4 border rounded-lg" style="border-color: var(--border-color);">
@@ -841,15 +835,6 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
                         });
                     ?>
                     <strong><?= count($out_items) ?></strong> medicine(s) completely out of stock.
-                    <?php if (count($out_items) > 0): ?>
-                        <span class="block text-xs text-gray-400 mt-1">
-                            <?php 
-                                $names = array_slice(array_column($out_items, 'medication_name'), 0, 5);
-                                echo implode(', ', $names);
-                                if (count($out_items) > 5) echo ' and ' . (count($out_items) - 5) . ' more';
-                            ?>
-                        </span>
-                    <?php endif; ?>
                 </p>
             </div>
         </div>
@@ -860,7 +845,7 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
         <p>
             <span class="footer-brand">Braick Dispensary</span> Management System
             <span class="text-gray-300 mx-2">|</span>
-            Low Stock Report V10.1
+            Low Stock Report V14
             <span class="text-gray-300 mx-2">|</span>
             <span id="footerTime"><?= date('h:i:s A') ?></span>
             <span class="text-gray-300 mx-2">|</span>
@@ -941,11 +926,11 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
         }
     });
 
-    console.log('%c💊 Braick - Low Stock Report V10.1', 'font-size:18px; font-weight:bold; color:#D97706;');
-    console.log('%c✅ LOW STOCK = Total Qty (batches zote) ≤ JUMLA ya reorder_levels za batches zenye stock', 'font-size:13px; color:#34D399; font-weight:bold;');
-    console.log('%c✅ GROUP BY medication_name - batches zote zinahesabiwa kwa jumla', 'font-size:13px; color:#34D399;');
+    console.log('%c💊 Braick - Low Stock Report V14', 'font-size:18px; font-weight:bold; color:#D97706;');
+    console.log('%c✅ CARD MOJA ya Low Stock (inajumuisha low + out)', 'font-size:13px; color:#34D399; font-weight:bold;');
+    console.log('%c✅ LOW STOCK = Total Qty (batches zote) ≤ REORDER LEVEL MOJA', 'font-size:13px; color:#34D399;');
     console.log('%c👤 User: <?= htmlspecialchars($user_full_name) ?>', 'font-size:13px; color:#0B5ED7;');
-    console.log('%c📦 Low Stock: <?= $low_stock_count ?> | Out of Stock: <?= $out_of_stock_count ?>', 'font-size:13px; color:#0B5ED7;');
+    console.log('%c📦 Low Stock (total): <?= $total_low_stock ?> (low=<?= $low_stock_only ?>, out=<?= $out_of_stock_count ?>)', 'font-size:13px; color:#0B5ED7;');
     console.log('%c⏰ Expiring Soon: <?= $expiring_soon_count ?>', 'font-size:13px; color:#DC2626;');
 </script>
 </body>
