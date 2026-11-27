@@ -1,14 +1,14 @@
 <?php
 // ================================================================
 // FILE: frontend/pages/doctor/consultation.php
-// V34 FINAL - COMPLETED VIEW WITH ALL SECTIONS
+// V35 FINAL — COMPLETE CONSULTATION WITH ALL CLINICAL NOTES
 // ================================================================
+// ✅ V35: Completed view inaonyesha Clinical Notes (Notes, Chief Complaint, HPI, Physical Exam)
+// ✅ V35: Mpangilio mpya: Clinical Notes → Lab Tests → Lab Results → Diagnosis → Meds → Proc → Equip → Bill
 // ✅ V34: Completed view inaonyesha Lab Tests + Lab Results sections
-// ✅ V34: Sections zote zinaonekana: Diagnosis, Lab, Meds, Proc, Equip, Bill
 // ✅ V33: Equipment batches ZOTE zinaonyeshwa (total + breakdown)
 // ✅ V33: Lab test inabaki active hata equipment ikiisha (OUT OF STOCK)
 // ✅ V33: Medications multi-batch GROUPED
-// ✅ V33: Bill item MOJA kwa prescription nzima
 // ✅ V32: Multi-batch stock distribution (FIFO by expiry)
 // ✅ V31: ensureBillExists(), status auto-promotion, BLUE CARDS
 // ================================================================
@@ -108,7 +108,6 @@ function ensureBillExists($db, $visit_id, $patient_id, $doctor_id, $doctor_branc
         $db->prepare("INSERT INTO bills (bill_number, patient_id, visit_id, subtotal, total_amount, balance, status, created_by, branch_id, created_at) VALUES (?, ?, ?, 0, 0, 0, 'pending', ?, ?, NOW())")
            ->execute([$bill_number, $patient_id, $visit_id, $doctor_id, $doctor_branch_id]);
         $bill_id = $db->lastInsertId();
-        error_log("ensureBillExists: Created new bill #$bill_id for visit #$visit_id");
         return $bill_id;
     } catch (Exception $e) {
         error_log("ensureBillExists ERROR: " . $e->getMessage());
@@ -608,7 +607,6 @@ try {
     $diseases_list = $stmt->fetchAll(PDO::FETCH_ASSOC);
 } catch (Exception $e) { $diseases_list = []; }
 
-// ✅ V33: Lab tests catalog with equipment batches
 $lab_tests_catalog = [];
 try {
     $stmt = $db->prepare("SELECT lc.id, lc.test_name, lc.test_code, lc.category, lc.price, lc.description, lc.reference_range FROM lab_tests_catalog lc WHERE lc.is_active = 1 AND (lc.branch_id = ? OR lc.branch_id IS NULL) ORDER BY lc.category, lc.test_name");
@@ -691,7 +689,6 @@ try {
     $lab_tests_catalog = []; 
 }
 
-// Medications grouped
 $medications_grouped = [];
 try {
     $stmt = $db->prepare("
@@ -1911,6 +1908,42 @@ include_once __DIR__ . '/../../components/doctor_sidebar.php';
         }
         .complaint-chip .chip-remove { cursor: pointer; font-weight: 800; opacity: 0.7; font-size: 0.9rem; line-height: 1; }
         .complaint-chip .chip-remove:hover { opacity: 1; }
+        
+        /* ═══════════════════════════════════════════════════════════
+           READ-ONLY NOTE (Completed View) — MPYA
+           ═══════════════════════════════════════════════════════════ */
+        .readonly-note {
+            flex: 1;
+            width: 100%;
+            padding: 14px 16px;
+            background: var(--bg-card);
+            border: 2px solid var(--border-color);
+            border-radius: var(--radius);
+            font-size: 0.88rem;
+            color: var(--text-primary);
+            line-height: 1.7;
+            white-space: pre-wrap;
+            word-break: break-word;
+            min-height: 80px;
+            font-family: 'Inter', sans-serif;
+        }
+        .readonly-note.empty {
+            color: var(--text-secondary);
+            font-style: italic;
+            background: var(--gray-50);
+            border-style: dashed;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 0.82rem;
+        }
+        [data-theme="dark"] .readonly-note {
+            background: var(--bg-card);
+            border-color: var(--border-color);
+        }
+        [data-theme="dark"] .readonly-note.empty {
+            background: var(--gray-50);
+        }
         
         .dropdown-section {
             border: 3px solid var(--border-color); border-radius: var(--radius-lg);
@@ -4172,43 +4205,102 @@ include_once __DIR__ . '/../../components/doctor_sidebar.php';
     
     <?php else: ?>
     <!-- ============================================================
-         ✅ V34: COMPLETED VIEW - SECTIONS ZOTE ZINAONEKANA
+         ✅ V35: COMPLETED VIEW — TAARIFA ZOTE ZA MGONJWA
+         Mpangilio: Clinical Notes → Lab Tests → Lab Results →
+                    Diagnosis → Medications → Procedures → Equipment → Bill
          ============================================================ -->
     
-    <!-- 1. DIAGNOSIS & TREATMENT -->
-    <div class="section-card section-purple">
+    <!-- ════════════════════════════════════════════════════════════
+         1. CLINICAL NOTES (Additional Notes, Chief Complaint, HPI, Physical Exam)
+         ════════════════════════════════════════════════════════════ -->
+    <div class="section-card section-warning">
         <div class="section-header">
             <div class="section-title">
-                <div class="title-icon" style="background: var(--purple-gradient);"><i class="fas fa-diagnoses"></i></div>
-                Diagnosis & Treatment Plan
+                <div class="title-icon" style="background: var(--warning-gradient);"><i class="fas fa-clipboard-list"></i></div>
+                Clinical Notes
             </div>
         </div>
         <div class="section-body">
-            <?php if (!empty($visit['diagnosis']) || !empty($visit['treatment'])): ?>
-                <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-bottom:16px;">
-                    <div class="info-cell" style="background: linear-gradient(135deg, var(--purple-bg), var(--bg-card));border-color:var(--purple);">
-                        <div class="info-label"><i class="fas fa-stethoscope"></i> Diagnosis</div>
-                        <div class="info-value" style="font-size:1rem;font-weight:800;color:var(--purple);"><?= htmlspecialchars($visit['diagnosis'] ?? 'N/A') ?></div>
+            <div class="complaint-grid">
+                
+                <!-- Additional Notes -->
+                <div class="complaint-box complaint-notes">
+                    <div class="box-header">
+                        <div class="box-icon"><i class="fas fa-sticky-note"></i></div>
+                        Additional Notes
                     </div>
-                    <div class="info-cell" style="background: linear-gradient(135deg, var(--primary-bg), var(--bg-card));border-color:var(--primary);">
-                        <div class="info-label"><i class="fas fa-barcode"></i> Disease Code</div>
-                        <div class="info-value" style="font-family:'JetBrains Mono',monospace;font-weight:800;color:var(--primary);"><?= htmlspecialchars($visit['disease_code'] ?? 'N/A') ?></div>
+                    <div class="box-body">
+                        <?php if (!empty($visit['notes'])): ?>
+                            <div class="readonly-note"><?= nl2br(htmlspecialchars($visit['notes'])) ?></div>
+                        <?php else: ?>
+                            <div class="readonly-note empty">No additional notes recorded</div>
+                        <?php endif; ?>
                     </div>
                 </div>
-                <div class="info-cell" style="background: linear-gradient(135deg, var(--success-bg), var(--bg-card));border-color:var(--success);">
-                    <div class="info-label"><i class="fas fa-prescription-bottle-medical"></i> Treatment Plan</div>
-                    <div class="info-value" style="font-size:0.9rem;white-space:pre-wrap;"><?= nl2br(htmlspecialchars($visit['treatment'] ?? 'No treatment plan recorded')) ?></div>
+                
+                <!-- Chief Complaint / Symptoms -->
+                <div class="complaint-box complaint-chief">
+                    <div class="box-header">
+                        <div class="box-icon"><i class="fas fa-notes-medical"></i></div>
+                        Chief Complaint
+                    </div>
+                    <div class="box-body">
+                        <?php 
+                        $symptom_list = [];
+                        if (!empty($visit['symptoms'])) {
+                            $symptom_list = array_filter(array_map('trim', explode(',', $visit['symptoms'])));
+                        }
+                        ?>
+                        <?php if (!empty($symptom_list)): ?>
+                            <div class="complaint-chips" style="margin-bottom:10px;">
+                                <?php foreach ($symptom_list as $symptom): ?>
+                                    <span class="complaint-chip"><?= htmlspecialchars($symptom) ?></span>
+                                <?php endforeach; ?>
+                            </div>
+                            <div class="readonly-note"><?= nl2br(htmlspecialchars($visit['symptoms'])) ?></div>
+                        <?php else: ?>
+                            <div class="readonly-note empty">No complaints recorded</div>
+                        <?php endif; ?>
+                    </div>
                 </div>
-            <?php else: ?>
-                <div style="text-align:center;padding:30px;color:var(--text-secondary);">
-                    <i class="fas fa-diagnoses" style="font-size:2rem;display:block;margin-bottom:8px;opacity:0.3;"></i>
-                    <p>No diagnosis recorded</p>
+                
+                <!-- HPI -->
+                <div class="complaint-box complaint-hpi">
+                    <div class="box-header">
+                        <div class="box-icon"><i class="fas fa-history"></i></div>
+                        History of Presenting Illness (HPI)
+                    </div>
+                    <div class="box-body">
+                        <?php if (!empty($visit['hpi'])): ?>
+                            <div class="readonly-note"><?= nl2br(htmlspecialchars($visit['hpi'])) ?></div>
+                        <?php else: ?>
+                            <div class="readonly-note empty">No HPI recorded</div>
+                        <?php endif; ?>
+                    </div>
                 </div>
-            <?php endif; ?>
+                
+                <!-- Physical Examination -->
+                <div class="complaint-box complaint-exam">
+                    <div class="box-header">
+                        <div class="box-icon"><i class="fas fa-stethoscope"></i></div>
+                        Physical Examination
+                    </div>
+                    <div class="box-body">
+                        <?php if (!empty($visit['physical_exam'])): ?>
+                            <div class="readonly-note"><?= nl2br(htmlspecialchars($visit['physical_exam'])) ?></div>
+                        <?php else: ?>
+                            <div class="readonly-note empty">No physical examination recorded</div>
+                        <?php endif; ?>
+                    </div>
+                </div>
+                
+            </div>
         </div>
     </div>
     
-    <!-- 2. ✅ V34: LABORATORY TESTS (Completed View) -->
+    <!-- ════════════════════════════════════════════════════════════
+         2. LABORATORY TESTS (zilizotumwa)
+         ════════════════════════════════════════════════════════════ -->
     <?php if (count($all_lab_tests) > 0): ?>
     <div class="section-card section-sky">
         <div class="section-header">
@@ -4263,7 +4355,9 @@ include_once __DIR__ . '/../../components/doctor_sidebar.php';
     </div>
     <?php endif; ?>
     
-    <!-- 3. ✅ V34: LABORATORY RESULTS (Completed View) -->
+    <!-- ════════════════════════════════════════════════════════════
+         3. LABORATORY RESULTS (zilizokamilika)
+         ════════════════════════════════════════════════════════════ -->
     <?php if ($lab_results_available): ?>
     <div class="section-card section-success">
         <div class="section-header">
@@ -4321,8 +4415,45 @@ include_once __DIR__ . '/../../components/doctor_sidebar.php';
         </div>
     </div>
     <?php endif; ?>
-
-    <!-- 4. MEDICATIONS -->
+    
+    <!-- ════════════════════════════════════════════════════════════
+         4. DIAGNOSIS & TREATMENT
+         ════════════════════════════════════════════════════════════ -->
+    <div class="section-card section-purple">
+        <div class="section-header">
+            <div class="section-title">
+                <div class="title-icon" style="background: var(--purple-gradient);"><i class="fas fa-diagnoses"></i></div>
+                Diagnosis & Treatment Plan
+            </div>
+        </div>
+        <div class="section-body">
+            <?php if (!empty($visit['diagnosis']) || !empty($visit['treatment'])): ?>
+                <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-bottom:16px;">
+                    <div class="info-cell" style="background: linear-gradient(135deg, var(--purple-bg), var(--bg-card));border-color:var(--purple);">
+                        <div class="info-label"><i class="fas fa-stethoscope"></i> Diagnosis</div>
+                        <div class="info-value" style="font-size:1rem;font-weight:800;color:var(--purple);"><?= htmlspecialchars($visit['diagnosis'] ?? 'N/A') ?></div>
+                    </div>
+                    <div class="info-cell" style="background: linear-gradient(135deg, var(--primary-bg), var(--bg-card));border-color:var(--primary);">
+                        <div class="info-label"><i class="fas fa-barcode"></i> Disease Code</div>
+                        <div class="info-value" style="font-family:'JetBrains Mono',monospace;font-weight:800;color:var(--primary);"><?= htmlspecialchars($visit['disease_code'] ?? 'N/A') ?></div>
+                    </div>
+                </div>
+                <div class="info-cell" style="background: linear-gradient(135deg, var(--success-bg), var(--bg-card));border-color:var(--success);">
+                    <div class="info-label"><i class="fas fa-prescription-bottle-medical"></i> Treatment Plan</div>
+                    <div class="info-value" style="font-size:0.9rem;white-space:pre-wrap;"><?= nl2br(htmlspecialchars($visit['treatment'] ?? 'No treatment plan recorded')) ?></div>
+                </div>
+            <?php else: ?>
+                <div style="text-align:center;padding:30px;color:var(--text-secondary);">
+                    <i class="fas fa-diagnoses" style="font-size:2rem;display:block;margin-bottom:8px;opacity:0.3;"></i>
+                    <p>No diagnosis recorded</p>
+                </div>
+            <?php endif; ?>
+        </div>
+    </div>
+    
+    <!-- ════════════════════════════════════════════════════════════
+         5. MEDICATIONS
+         ════════════════════════════════════════════════════════════ -->
     <?php if (count($grouped_prescriptions) > 0): ?>
     <div class="section-card section-success">
         <div class="section-header">
@@ -4387,7 +4518,9 @@ include_once __DIR__ . '/../../components/doctor_sidebar.php';
     </div>
     <?php endif; ?>
 
-    <!-- 5. PROCEDURES -->
+    <!-- ════════════════════════════════════════════════════════════
+         6. PROCEDURES
+         ════════════════════════════════════════════════════════════ -->
     <?php if (count($procedures) > 0): ?>
     <div class="section-card section-purple">
         <div class="section-header">
@@ -4428,7 +4561,9 @@ include_once __DIR__ . '/../../components/doctor_sidebar.php';
     </div>
     <?php endif; ?>
 
-    <!-- 6. EQUIPMENT -->
+    <!-- ════════════════════════════════════════════════════════════
+         7. EQUIPMENT
+         ════════════════════════════════════════════════════════════ -->
     <?php if (count($equipment_items_display) > 0): ?>
     <div class="section-card section-warning">
         <div class="section-header">
@@ -4472,7 +4607,9 @@ include_once __DIR__ . '/../../components/doctor_sidebar.php';
     </div>
     <?php endif; ?>
 
-    <!-- 7. BILL ITEMS -->
+    <!-- ════════════════════════════════════════════════════════════
+         8. BILL ITEMS
+         ════════════════════════════════════════════════════════════ -->
     <?php if (count($bill_items) > 0): ?>
     <div class="section-card section-primary">
         <div class="section-header">
@@ -4568,7 +4705,7 @@ include_once __DIR__ . '/../../components/doctor_sidebar.php';
         <p>
             <span style="color:var(--primary);font-weight:700;">Braick Dispensary</span> Management System
             <span style="margin:0 8px;color:var(--border-color);">|</span>
-            Consultation V34
+            Consultation V35
             <span style="margin:0 8px;color:var(--border-color);">|</span>
             <?= htmlspecialchars($visit['visit_number'] ?? 'N/A') ?>
             <span style="margin:0 8px;color:var(--border-color);">|</span>
