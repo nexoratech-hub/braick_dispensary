@@ -1,17 +1,17 @@
 <?php
 // ================================================================
 // FILE: frontend/pages/admin/purchases.php
-// ADMIN - PURCHASE MANAGEMENT V15
+// ADMIN - PURCHASE MANAGEMENT V16
+// ✅ V16: Autocomplete inaonyesha dawa ZOTE (hata out of stock)
+// ✅ V16: Dawa out of stock inakuja na bei za zamani + category + unit + reorder
+// ✅ V16: batch_count inahesabu batches zenye stock tu (kwa badge)
 // ✅ V15: MONEY FORMAT AUTO (1,000,000) kwenye inputs ZOTE za money
 // ✅ V15: JS inaweka koma automatic + inaondoa kabla ya submit
 // ✅ V14: Autocomplete inajaza data ZOTE (category, unit, buying_price, selling_price, supplier, reorder_level)
 // ✅ V14: Reorder level inaweza kubadilishwa -> batches ZOTE zinabadilika
-// ✅ V14: Batch mpya inatumia reorder_level ya batch ya kwanza (kama haijabadilishwa)
 // ✅ V10.1: GLOBAL DISCOUNT (Amount default / Percent) - inapunguza BUYING COST
-// ✅ V10.1: Inventory unit_cost = baada ya discount
 // ✅ Cancel reason OPTIONAL kwa admin
 // ✅ Kila IN_PROGRESS invoice ina button ya DELETE
-// ✅ Kila purchase inaunda NEW BATCH (haiongezi kwenye iliyopo)
 // ================================================================
 
 if (session_status() === PHP_SESSION_NONE) {
@@ -202,7 +202,7 @@ $predefined_units = [
 ];
 
 // ================================================================
-// HELPERS
+// HELPERS — V16: EXCLUDE hidden only (include out of stock)
 // ================================================================
 function getExistingReorderLevelAdmin($db, $item_name, $item_type, $branch_id) {
     if (empty($item_name)) return 0;
@@ -211,7 +211,7 @@ function getExistingReorderLevelAdmin($db, $item_name, $item_type, $branch_id) {
     try {
         $stmt = $db->prepare("
             SELECT reorder_level FROM {$table} 
-            WHERE {$name_col} = ? AND branch_id = ? AND quantity > 0 
+            WHERE {$name_col} = ? AND branch_id = ? AND status != 'hidden'
             ORDER BY id ASC LIMIT 1
         ");
         $stmt->execute([$item_name, $branch_id]);
@@ -228,7 +228,7 @@ function updateAllBatchesReorderLevelAdmin($db, $item_name, $item_type, $branch_
     try {
         $stmt = $db->prepare("
             UPDATE {$table} SET reorder_level = ? 
-            WHERE {$name_col} = ? AND branch_id = ? AND quantity > 0
+            WHERE {$name_col} = ? AND branch_id = ? AND status != 'hidden'
         ");
         $stmt->execute([$new_reorder, $item_name, $branch_id]);
         return $stmt->rowCount();
@@ -893,50 +893,58 @@ if ($purchase_id > 0) {
         $stmt->execute([$purchase_id]);
         $purchase_items = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
+        // ============================================================
+        // ✅ V16: MEDICINES AUTOCOMPLETE — INCLUDE OUT OF STOCK
+        // Tunachukua batches zote zenye status != 'hidden' (hata qty=0)
+        // Kwa hiyo dawa out of stock inaonekana na bei za zamani
+        // ============================================================
         $stmt = $db->prepare("
             SELECT 
                 mi.medication_name, mi.id, mi.category, mi.unit, mi.reorder_level,
                 mi.selling_price, mi.unit_cost AS buying_price, mi.supplier,
                 mi.batch_number AS last_batch_number,
-                COUNT(DISTINCT mi2.id) AS batch_count,
-                SUM(mi2.quantity) AS total_quantity
+                COUNT(DISTINCT CASE WHEN mi2.quantity > 0 THEN mi2.id END) AS batch_count,
+                SUM(COALESCE(mi2.quantity, 0)) AS total_quantity
             FROM medications_inventory mi
             INNER JOIN (
                 SELECT medication_name, MAX(id) AS max_id
                 FROM medications_inventory
-                WHERE branch_id = ? AND quantity > 0
+                WHERE branch_id = ? AND status != 'hidden'
                 GROUP BY medication_name
             ) latest ON mi.id = latest.max_id
             LEFT JOIN medications_inventory mi2
                 ON mi2.medication_name = mi.medication_name
                AND mi2.branch_id = mi.branch_id
-               AND mi2.quantity > 0
-            WHERE mi.branch_id = ? AND mi.quantity > 0
+               AND mi2.status != 'hidden'
+            WHERE mi.branch_id = ? AND mi.status != 'hidden'
             GROUP BY mi.medication_name, mi.id
             ORDER BY mi.medication_name
         ");
         $stmt->execute([$purchase_branch, $purchase_branch]);
         $all_medicines = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
+        // ============================================================
+        // ✅ V16: EQUIPMENT AUTOCOMPLETE — INCLUDE OUT OF STOCK
+        // ============================================================
         $stmt = $db->prepare("
             SELECT 
                 me.equipment_name, me.id, me.category, me.unit, me.reorder_level,
                 me.selling_price, me.unit_cost AS buying_price, me.supplier,
                 me.batch_number AS last_batch_number,
-                COUNT(DISTINCT me2.id) AS batch_count,
-                SUM(me2.quantity) AS total_quantity
+                COUNT(DISTINCT CASE WHEN me2.quantity > 0 THEN me2.id END) AS batch_count,
+                SUM(COALESCE(me2.quantity, 0)) AS total_quantity
             FROM medical_equipment me
             INNER JOIN (
                 SELECT equipment_name, MAX(id) AS max_id
                 FROM medical_equipment
-                WHERE branch_id = ? AND quantity > 0
+                WHERE branch_id = ? AND status != 'hidden'
                 GROUP BY equipment_name
             ) latest ON me.id = latest.max_id
             LEFT JOIN medical_equipment me2
                 ON me2.equipment_name = me.equipment_name
                AND me2.branch_id = me.branch_id
-               AND me2.quantity > 0
-            WHERE me.branch_id = ? AND me.quantity > 0
+               AND me2.status != 'hidden'
+            WHERE me.branch_id = ? AND me.status != 'hidden'
             GROUP BY me.equipment_name, me.id
             ORDER BY me.equipment_name
         ");
@@ -1428,6 +1436,16 @@ include_once __DIR__ . '/../../components/admin_sidebar.php';
         display: inline-block;
         background: #D1FAE5;
         color: #059669;
+        padding: 1px 6px;
+        border-radius: 8px;
+        font-size: 0.55rem;
+        font-weight: 700;
+        margin-left: 4px;
+    }
+    .autocomplete-item-purch .out-of-stock-badge-purch {
+        display: inline-block;
+        background: #FEE2E2;
+        color: #DC2626;
         padding: 1px 6px;
         border-radius: 8px;
         font-size: 0.55rem;
@@ -2282,7 +2300,7 @@ include_once __DIR__ . '/../../components/admin_sidebar.php';
                         <h4 class="card-title-purch" style="font-size:0.85rem;">
                             <i class="fas fa-plus-circle green"></i> Add Medicine Batch
                             <span style="font-size:0.65rem;color:#059669;font-weight:500;margin-left:6px;">
-                                (fields zina-auto-fill baada ya kuchagua dawa)
+                                (fields zina-auto-fill baada ya kuchagua dawa — hata out of stock)
                             </span>
                         </h4>
                     </div>
@@ -2427,7 +2445,7 @@ include_once __DIR__ . '/../../components/admin_sidebar.php';
                         <h4 class="card-title-purch" style="font-size:0.85rem;">
                             <i class="fas fa-plus-circle purple"></i> Add Equipment Batch
                             <span style="font-size:0.65rem;color:#7C3AED;font-weight:500;margin-left:6px;">
-                                (fields zina-auto-fill baada ya kuchagua equipment)
+                                (fields zina-auto-fill baada ya kuchagua equipment — hata out of stock)
                             </span>
                         </h4>
                     </div>
@@ -2743,7 +2761,6 @@ include_once __DIR__ . '/../../components/admin_sidebar.php';
 <script>
     // ================================================================
     // ✅ V15: MONEY FORMAT AUTO (1,000,000)
-    // Inaweka koma automatic unapoandika
     // ================================================================
     
     function formatMoneyInput(value, allowDecimal) {
@@ -2782,7 +2799,6 @@ include_once __DIR__ . '/../../components/admin_sidebar.php';
         if (input.dataset.moneyFormatted === '1') return;
         input.dataset.moneyFormatted = '1';
         
-        // Ruka kama ni discount percent mode
         if (input.id === 'discountValueInput') {
             const mode = document.getElementById('discountTypeInput')?.value || 'amount';
             if (mode === 'percent') return;
@@ -2793,7 +2809,6 @@ include_once __DIR__ . '/../../components/admin_sidebar.php';
         }
         
         input.addEventListener('input', function() {
-            // Ruka kama discount ni percent
             if (this.id === 'discountValueInput') {
                 const mode = document.getElementById('discountTypeInput')?.value || 'amount';
                 if (mode === 'percent') {
@@ -2843,7 +2858,6 @@ include_once __DIR__ . '/../../components/admin_sidebar.php';
             
             form.addEventListener('submit', function() {
                 form.querySelectorAll('input.money-input').forEach(function(input) {
-                    // Discount amount mode pekee — percent acha kama ilivyo
                     if (input.id === 'discountValueInput') {
                         const mode = document.getElementById('discountTypeInput')?.value || 'amount';
                         if (mode === 'percent') return;
@@ -2873,7 +2887,7 @@ include_once __DIR__ . '/../../components/admin_sidebar.php';
     }
     
     // ================================================================
-    // ✅ V14: JSON DATA
+    // ✅ V16: JSON DATA
     // ================================================================
     const MED_REORDER_MAP = <?= json_encode($med_reorder_map, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) ?>;
     const EQUIP_REORDER_MAP = <?= json_encode($equip_reorder_map, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) ?>;
@@ -2958,17 +2972,21 @@ include_once __DIR__ . '/../../components/admin_sidebar.php';
             if (q.length < 1) { medAutocomplete.classList.remove('show'); return; }
             const matches = ALL_MEDICINES.filter(m => m.name.toLowerCase().includes(q)).slice(0, 10);
             if (matches.length === 0) { medAutocomplete.classList.remove('show'); return; }
-            medAutocomplete.innerHTML = matches.map(m => `
+            medAutocomplete.innerHTML = matches.map(m => {
+                const isOutOfStock = m.batch_count === 0 || m.total_quantity <= 0;
+                return `
                 <div class="autocomplete-item-purch" onclick="selectMedicine('${m.name.replace(/'/g, "\\'")}')">
                     <strong>${m.name}</strong>
                     ${m.batch_count > 0 ? `<span class="existing-badge-purch"><i class="fas fa-layer-group"></i> ${m.batch_count} batch${m.batch_count > 1 ? 'es' : ''}</span>` : ''}
+                    ${isOutOfStock ? `<span class="out-of-stock-badge-purch"><i class="fas fa-exclamation-triangle"></i> OUT OF STOCK</span>` : ''}
                     <span class="item-detail-purch">
                         ${m.category || 'N/A'} · ${m.batch_count > 0 
                             ? `Buy: TSh ${Math.round(m.buying_price).toLocaleString()} · Sell: TSh ${Math.round(m.selling_price).toLocaleString()}`
                             : 'New item'}
                     </span>
                 </div>
-            `).join('');
+                `;
+            }).join('');
             medAutocomplete.classList.add('show');
         });
         medNameInput.addEventListener('blur', function() {
@@ -3048,17 +3066,21 @@ include_once __DIR__ . '/../../components/admin_sidebar.php';
             if (q.length < 1) { equipAutocomplete.classList.remove('show'); return; }
             const matches = ALL_EQUIPMENT.filter(e => e.name.toLowerCase().includes(q)).slice(0, 10);
             if (matches.length === 0) { equipAutocomplete.classList.remove('show'); return; }
-            equipAutocomplete.innerHTML = matches.map(e => `
+            equipAutocomplete.innerHTML = matches.map(e => {
+                const isOutOfStock = e.batch_count === 0 || e.total_quantity <= 0;
+                return `
                 <div class="autocomplete-item-purch" onclick="selectEquipment('${e.name.replace(/'/g, "\\'")}')">
                     <strong>${e.name}</strong>
                     ${e.batch_count > 0 ? `<span class="existing-badge-purch"><i class="fas fa-layer-group"></i> ${e.batch_count} batch${e.batch_count > 1 ? 'es' : ''}</span>` : ''}
+                    ${isOutOfStock ? `<span class="out-of-stock-badge-purch"><i class="fas fa-exclamation-triangle"></i> OUT OF STOCK</span>` : ''}
                     <span class="item-detail-purch">
                         ${e.category || 'N/A'} · ${e.batch_count > 0 
                             ? `Buy: TSh ${Math.round(e.buying_price).toLocaleString()} · Sell: TSh ${Math.round(e.selling_price).toLocaleString()}`
                             : 'New item'}
                     </span>
                 </div>
-            `).join('');
+                `;
+            }).join('');
             equipAutocomplete.classList.add('show');
         });
         equipNameInput.addEventListener('blur', function() {
@@ -3330,7 +3352,6 @@ include_once __DIR__ . '/../../components/admin_sidebar.php';
         
         if (!input) return;
         
-        // ✅ V15: strip commas before parsing
         const val = parseFloat(stripMoneyFormat(input.value)) || 0;
         let discountAmount = 0;
         
@@ -3363,12 +3384,10 @@ include_once __DIR__ . '/../../components/admin_sidebar.php';
     // INIT on DOM ready
     // ================================================================
     document.addEventListener('DOMContentLoaded', function() {
-        // Init money formatting
         initMoneyFormatting();
         hookAllForms();
         observeNewInputs();
         
-        // Update reorder info on load
         const medInput = document.getElementById('purchaseMedicineName');
         if (medInput && medInput.value) {
             updateReorderInfo('medicine', medInput.value);
@@ -3379,7 +3398,6 @@ include_once __DIR__ . '/../../components/admin_sidebar.php';
             updateReorderInfo('equipment', equipInput.value);
         }
         
-        // Update discount preview on load
         if (document.getElementById('discountValueInput')) {
             updateDiscountPreview();
         }

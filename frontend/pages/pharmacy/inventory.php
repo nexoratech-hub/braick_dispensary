@@ -1,10 +1,12 @@
 <?php
 // ================================================================
 // FILE: frontend/pages/pharmacy/inventory.php
-// PHARMACY - COMPLETE INVENTORY V12
+// PHARMACY - COMPLETE INVENTORY V13
+// ✅ V13: Zero-qty batches = HIDDEN (not deleted) - can be restored
+// ✅ V13: Dawa inabaki kwenye DB, inaweza ku-search wakati wa ku-add
+// ✅ V13: Haionekani kwenye inventory list (hidden)
 // ✅ V12: Low Stock = Low + Out (sawa na low_stock.php = 115)
 // ✅ V12: Reorder level MOJA TU per medicine (from first batch)
-// ✅ V12: Zero-qty batches zinafutwa (auto-delete)
 // ✅ V11: ONE reorder_level per medicine
 // ✅ V9: Current batch FIFO logic
 // ✅ Modal ipo MBELE ya sidebar (z-index 999999)
@@ -68,13 +70,27 @@ try {
 }
 
 // ================================================================
-// AUTO-DELETE batches with quantity <= 0
+// ✅ V13: SOFT-DELETE — Zero-qty batches → HIDDEN (NOT deleted)
+// Dawa inabaki kwenye DB (inaweza ku-search wakati wa ku-add)
+// Haionekani kwenye inventory list (hidden)
 // ================================================================
 try {
-    $stmt = $db->prepare("DELETE FROM medications_inventory WHERE quantity <= 0 AND branch_id = ?");
+    $stmt = $db->prepare("
+        UPDATE medications_inventory 
+        SET status = 'hidden', quantity = 0 
+        WHERE quantity <= 0 
+          AND branch_id = ? 
+          AND status NOT IN ('hidden', 'inactive')
+    ");
     $stmt->execute([$user_branch_id]);
     
-    $stmt = $db->prepare("DELETE FROM medical_equipment WHERE quantity <= 0 AND branch_id = ?");
+    $stmt = $db->prepare("
+        UPDATE medical_equipment 
+        SET status = 'hidden', quantity = 0 
+        WHERE quantity <= 0 
+          AND branch_id = ? 
+          AND status NOT IN ('hidden', 'inactive')
+    ");
     $stmt->execute([$user_branch_id]);
 } catch (Exception $e) {}
 
@@ -123,14 +139,14 @@ try {
 } catch (Exception $e) {}
 
 // ================================================================
-// GET CATEGORIES
+// GET CATEGORIES (exclude hidden)
 // ================================================================
 $med_categories = [];
-$stmt = $db->query("SELECT DISTINCT category FROM medications_inventory WHERE category IS NOT NULL AND category != '' AND category != '__other__' ORDER BY category");
+$stmt = $db->query("SELECT DISTINCT category FROM medications_inventory WHERE category IS NOT NULL AND category != '' AND category != '__other__' AND status != 'hidden' ORDER BY category");
 $med_categories = $stmt->fetchAll();
 
 $equip_categories = [];
-$stmt = $db->query("SELECT DISTINCT category FROM medical_equipment WHERE category IS NOT NULL AND category != '' AND category != '__other__' ORDER BY category");
+$stmt = $db->query("SELECT DISTINCT category FROM medical_equipment WHERE category IS NOT NULL AND category != '' AND category != '__other__' AND status != 'hidden' ORDER BY category");
 $equip_categories = $stmt->fetchAll();
 
 $message = '';
@@ -160,7 +176,7 @@ $stock_filter = isset($_GET['stock']) ? trim($_GET['stock']) : '';
 $expiry_filter = isset($_GET['expiry']) ? trim($_GET['expiry']) : '';
 
 // ================================================================
-// MEDICINES QUERY
+// MEDICINES QUERY — EXCLUDE hidden
 // ================================================================
 $med_query = "
     SELECT 
@@ -192,7 +208,7 @@ $med_query = "
         END as computed_status
     FROM medications_inventory m
     LEFT JOIN users u ON m.added_by = u.id
-    WHERE m.branch_id = ?
+    WHERE m.branch_id = ? AND m.status != 'hidden'
 ";
 $med_params = [$user_branch_id];
 
@@ -278,7 +294,7 @@ if ($stock_filter === 'low' || $stock_filter === 'out') {
 }
 
 // ================================================================
-// EQUIPMENT QUERY
+// EQUIPMENT QUERY — EXCLUDE hidden
 // ================================================================
 $equip_query = "
     SELECT 
@@ -310,7 +326,7 @@ $equip_query = "
         END as computed_status
     FROM medical_equipment e
     LEFT JOIN users u ON e.added_by = u.id
-    WHERE e.branch_id = ?
+    WHERE e.branch_id = ? AND e.status != 'hidden'
 ";
 $equip_params = [$user_branch_id];
 
@@ -396,7 +412,7 @@ if ($stock_filter === 'low' || $stock_filter === 'out') {
 }
 
 // ================================================================
-// STATISTICS - MEDICINES
+// STATISTICS - MEDICINES (exclude hidden)
 // ================================================================
 $stmt = $db->prepare("SELECT COUNT(DISTINCT medication_name) as count FROM medications_inventory WHERE branch_id = ? AND status = 'active' AND (expiry_date IS NULL OR expiry_date >= CURDATE() OR expiry_date = '0000-00-00')");
 $stmt->execute([$user_branch_id]);
@@ -410,9 +426,7 @@ $stmt = $db->prepare("SELECT COUNT(DISTINCT medication_name) as count FROM medic
 $stmt->execute([$user_branch_id]);
 $med_out_of_stock = $stmt->fetch()['count'] ?? 0;
 
-// ================================================================
-// ✅ V12: LOW STOCK = LOW + OUT (sawa na low_stock.php = 115)
-// ================================================================
+// ✅ V12: LOW STOCK = LOW + OUT
 $stmt = $db->prepare("
     SELECT 
         m.medication_name,
@@ -430,7 +444,7 @@ $stmt = $db->prepare("
             LIMIT 1
         ) as reorder_single
     FROM medications_inventory m
-    WHERE m.branch_id = ? AND m.status = 'active'
+    WHERE m.branch_id = ? AND m.status = 'active' AND m.status != 'hidden'
     GROUP BY m.medication_name, m.branch_id
 ");
 $stmt->execute([$user_branch_id]);
@@ -453,18 +467,17 @@ foreach ($all_med_groups as $g) {
     }
 }
 
-// ✅ LOW STOCK = low + out (115)
 $med_low_stock = $med_low_only + $med_out_count;
 
 $stmt = $db->prepare("SELECT COUNT(DISTINCT medication_name) as count FROM medications_inventory WHERE branch_id = ? AND expiry_date IS NOT NULL AND expiry_date != '0000-00-00' AND expiry_date BETWEEN CURDATE() AND DATE_ADD(CURDATE(), INTERVAL 30 DAY) AND status = 'active'");
 $stmt->execute([$user_branch_id]);
 $med_expiring = $stmt->fetch()['count'] ?? 0;
 
-$stmt = $db->prepare("SELECT COUNT(DISTINCT medication_name) as count FROM medications_inventory WHERE branch_id = ? AND expiry_date IS NOT NULL AND expiry_date != '0000-00-00' AND expiry_date < CURDATE()");
+$stmt = $db->prepare("SELECT COUNT(DISTINCT medication_name) as count FROM medications_inventory WHERE branch_id = ? AND expiry_date IS NOT NULL AND expiry_date != '0000-00-00' AND expiry_date < CURDATE() AND status != 'hidden'");
 $stmt->execute([$user_branch_id]);
 $med_expired = $stmt->fetch()['count'] ?? 0;
 
-$stmt = $db->prepare("SELECT COUNT(DISTINCT medication_name) as count FROM medications_inventory WHERE branch_id = ? AND (status = 'inactive' OR (expiry_date IS NOT NULL AND expiry_date != '0000-00-00' AND expiry_date < CURDATE()))");
+$stmt = $db->prepare("SELECT COUNT(DISTINCT medication_name) as count FROM medications_inventory WHERE branch_id = ? AND status != 'hidden' AND (status = 'inactive' OR (expiry_date IS NOT NULL AND expiry_date != '0000-00-00' AND expiry_date < CURDATE()))");
 $stmt->execute([$user_branch_id]);
 $med_inactive = $stmt->fetch()['count'] ?? 0;
 
@@ -473,7 +486,7 @@ $stmt->execute([$user_branch_id]);
 $med_value = $stmt->fetch(PDO::FETCH_ASSOC)['total_value'] ?? 0;
 
 // ================================================================
-// STATISTICS - EQUIPMENT
+// STATISTICS - EQUIPMENT (exclude hidden)
 // ================================================================
 $stmt = $db->prepare("SELECT COUNT(DISTINCT equipment_name) as count FROM medical_equipment WHERE branch_id = ? AND status = 'active' AND (expiry_date IS NULL OR expiry_date >= CURDATE() OR expiry_date = '0000-00-00')");
 $stmt->execute([$user_branch_id]);
@@ -505,7 +518,7 @@ $stmt = $db->prepare("
             LIMIT 1
         ) as reorder_single
     FROM medical_equipment e
-    WHERE e.branch_id = ? AND e.status = 'active'
+    WHERE e.branch_id = ? AND e.status = 'active' AND e.status != 'hidden'
     GROUP BY e.equipment_name, e.branch_id
 ");
 $stmt->execute([$user_branch_id]);
@@ -528,18 +541,17 @@ foreach ($all_equip_groups as $g) {
     }
 }
 
-// ✅ Low stock equipment = low + out
 $equip_low_stock = $equip_low_only + $equip_out_count;
 
 $stmt = $db->prepare("SELECT COUNT(DISTINCT equipment_name) as count FROM medical_equipment WHERE branch_id = ? AND expiry_date IS NOT NULL AND expiry_date != '0000-00-00' AND expiry_date BETWEEN CURDATE() AND DATE_ADD(CURDATE(), INTERVAL 30 DAY) AND status = 'active'");
 $stmt->execute([$user_branch_id]);
 $equip_expiring = $stmt->fetch()['count'] ?? 0;
 
-$stmt = $db->prepare("SELECT COUNT(DISTINCT equipment_name) as count FROM medical_equipment WHERE branch_id = ? AND expiry_date IS NOT NULL AND expiry_date != '0000-00-00' AND expiry_date < CURDATE()");
+$stmt = $db->prepare("SELECT COUNT(DISTINCT equipment_name) as count FROM medical_equipment WHERE branch_id = ? AND expiry_date IS NOT NULL AND expiry_date != '0000-00-00' AND expiry_date < CURDATE() AND status != 'hidden'");
 $stmt->execute([$user_branch_id]);
 $equip_expired = $stmt->fetch()['count'] ?? 0;
 
-$stmt = $db->prepare("SELECT COUNT(DISTINCT equipment_name) as count FROM medical_equipment WHERE branch_id = ? AND (status = 'inactive' OR (expiry_date IS NOT NULL AND expiry_date != '0000-00-00' AND expiry_date < CURDATE()))");
+$stmt = $db->prepare("SELECT COUNT(DISTINCT equipment_name) as count FROM medical_equipment WHERE branch_id = ? AND status != 'hidden' AND (status = 'inactive' OR (expiry_date IS NOT NULL AND expiry_date != '0000-00-00' AND expiry_date < CURDATE()))");
 $stmt->execute([$user_branch_id]);
 $equip_inactive = $stmt->fetch()['count'] ?? 0;
 
@@ -558,7 +570,7 @@ $stmt->execute([$user_id, $user_branch_id]);
 $in_progress_purchases = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
 // ================================================================
-// VIEW MODAL DATA
+// VIEW MODAL DATA — INCLUDE hidden (ili uone batches zote)
 // ================================================================
 $view_data = null;
 $view_batches = [];
@@ -572,7 +584,9 @@ if ($view_id > 0) {
         if ($name_row) {
             $view_name = $name_row['medication_name'];
             
-            $stmt = $db->prepare("SELECT m.*, u.full_name as added_by_full_name FROM medications_inventory m LEFT JOIN users u ON m.added_by = u.id WHERE m.medication_name = ? AND m.branch_id = ? ORDER BY m.expiry_date ASC, m.id ASC");
+            $stmt = $db->prepare("SELECT m.*, u.full_name as added_by_full_name FROM medications_inventory m LEFT JOIN users u ON m.added_by = u.id WHERE m.medication_name = ? AND m.branch_id = ? ORDER BY 
+                CASE WHEN m.status = 'hidden' THEN 1 ELSE 0 END ASC,
+                m.expiry_date ASC, m.id ASC");
             $stmt->execute([$view_name, $user_branch_id]);
             $view_batches = $stmt->fetchAll();
             $view_data = $view_batches[0] ?? null;
@@ -584,7 +598,9 @@ if ($view_id > 0) {
         if ($name_row) {
             $view_name = $name_row['equipment_name'];
             
-            $stmt = $db->prepare("SELECT e.*, u.full_name as added_by_full_name FROM medical_equipment e LEFT JOIN users u ON e.added_by = u.id WHERE e.equipment_name = ? AND e.branch_id = ? ORDER BY e.expiry_date ASC, e.id ASC");
+            $stmt = $db->prepare("SELECT e.*, u.full_name as added_by_full_name FROM medical_equipment e LEFT JOIN users u ON e.added_by = u.id WHERE e.equipment_name = ? AND e.branch_id = ? ORDER BY 
+                CASE WHEN e.status = 'hidden' THEN 1 ELSE 0 END ASC,
+                e.expiry_date ASC, e.id ASC");
             $stmt->execute([$view_name, $user_branch_id]);
             $view_batches = $stmt->fetchAll();
             $view_data = $view_batches[0] ?? null;
@@ -610,12 +626,14 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
         --bg-body: #F1F5F9; --bg-card: #FFFFFF;
         --border-color: #E2E8F0;
         --text-primary: #0F172A; --text-secondary: #475569; --text-muted: #94A3B8;
+        --gray: #6B7280; --gray-light: #F3F4F6;
     }
     
     [data-theme="dark"] {
         --bg-body: #0F172A; --bg-card: #1E293B;
         --border-color: #334155;
         --text-primary: #F1F5F9; --text-secondary: #94A3B8; --text-muted: #64748B;
+        --gray-light: #1F2937;
     }
     
     * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -835,6 +853,8 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
     .filter-btn.active { background: var(--primary); border-color: var(--primary); color: white; }
     .filter-btn.clear-filter { border-color: var(--danger); color: var(--danger); }
     .filter-btn.clear-filter:hover { background: var(--danger); color: white; }
+    .filter-btn.hidden-filter { border-color: var(--gray); color: var(--gray); }
+    .filter-btn.hidden-filter:hover { background: var(--gray); color: white; }
     
     .filter-form { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
     
@@ -1078,6 +1098,7 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
     }
     .status-badge.active { background: var(--success-light); color: var(--success); border: 1px solid rgba(5, 150, 105, 0.3); }
     .status-badge.inactive { background: var(--danger-light); color: var(--danger); border: 1px solid rgba(220, 38, 38, 0.3); }
+    .status-badge.hidden { background: var(--gray-light); color: var(--gray); border: 1px solid rgba(107, 114, 128, 0.3); }
     
     .stock-badge {
         padding: 6px 14px; border-radius: 20px;
@@ -1319,6 +1340,8 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
     .view-items-table tbody tr:nth-child(even) { background: rgba(11, 94, 215, 0.03); }
     [data-theme="dark"] .view-items-table tbody tr:nth-child(even) { background: rgba(11, 94, 215, 0.08); }
     .view-items-table tbody tr:hover { background: rgba(209, 250, 229, 0.4); }
+    .view-items-table tbody tr.row-hidden { background: var(--gray-light); opacity: 0.75; }
+    [data-theme="dark"] .view-items-table tbody tr.row-hidden { background: #1F2937; }
     
     .footer {
         padding: 12px 0;
@@ -1376,7 +1399,7 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
                 <i class="fas fa-warehouse"></i> Inventory
             </h1>
             <p class="page-subtitle">
-                Manage medicines and medical equipment (Single Reorder Level per Item)
+                Manage medicines and medical equipment (Zero-qty = Hidden, NOT deleted)
                 <span class="branch-tag">
                     <i class="fas fa-store-alt"></i> <?= htmlspecialchars($user_branch_name) ?>
                 </span>
@@ -2091,7 +2114,7 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
                 <i class="fas fa-layer-group" style="color:var(--primary);"></i>
                 All Batches (<?= count($view_batches) ?>)
                 <span style="font-size:0.65rem;color:var(--text-muted);font-weight:500;">
-                    (zero-qty batches auto-deleted)
+                    (zero-qty batches marked as HIDDEN, not deleted)
                 </span>
             </h4>
             
@@ -2117,8 +2140,9 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
                                 $bstatus = $batch['status'] ?? 'inactive';
                                 $bis_expired = (!empty($bexpiry) && $bexpiry !== '0000-00-00' && strtotime($bexpiry) < strtotime('today'));
                                 $bvalid = ($bqty > 0 && $bstatus === 'active' && !$bis_expired);
+                                $bis_hidden = ($bstatus === 'hidden');
                             ?>
-                            <tr>
+                            <tr class="<?= $bis_hidden ? 'row-hidden' : '' ?>">
                                 <td style="text-align:center;font-weight:700;color:var(--text-secondary);"><?= $bIdx++ ?></td>
                                 <td>
                                     <span class="batch-number"><?= htmlspecialchars($batch['batch_number'] ?? 'N/A') ?></span>
@@ -2134,10 +2158,16 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
                                     <?php endif; ?>
                                 </td>
                                 <td style="text-align:center;">
-                                    <span class="status-badge <?= $bvalid ? 'active' : 'inactive' ?>">
-                                        <i class="fas <?= $bvalid ? 'fa-circle-check' : 'fa-circle-xmark' ?>"></i>
-                                        <?= $bvalid ? 'Valid' : ($bis_expired ? 'Expired' : 'Inactive') ?>
-                                    </span>
+                                    <?php if ($bis_hidden): ?>
+                                        <span class="status-badge hidden">
+                                            <i class="fas fa-eye-slash"></i> Hidden
+                                        </span>
+                                    <?php else: ?>
+                                        <span class="status-badge <?= $bvalid ? 'active' : 'inactive' ?>">
+                                            <i class="fas <?= $bvalid ? 'fa-circle-check' : 'fa-circle-xmark' ?>"></i>
+                                            <?= $bvalid ? 'Valid' : ($bis_expired ? 'Expired' : 'Inactive') ?>
+                                        </span>
+                                    <?php endif; ?>
                                 </td>
                                 <td style="text-align:center;font-weight:600;color:var(--success);">
                                     <?= (int)($batch['reorder_level'] ?? 0) ?>
@@ -2166,93 +2196,111 @@ include_once __DIR__ . '/../../components/pharmacy_sidebar.php';
 <?php endif; ?>
 
 <script>
-    // TAB SWITCHING
-    function switchTab(tab) {
-        document.querySelectorAll('.tab-content').forEach(el => el.classList.remove('active'));
-        document.querySelectorAll('.tab-btn').forEach(el => el.classList.remove('active'));
-        
-        document.getElementById('tab-' + tab).classList.add('active');
-        event.target.closest('.tab-btn').classList.add('active');
-        
-        const url = new URL(window.location);
-        url.searchParams.set('tab', tab);
-        url.searchParams.delete('view');
-        url.searchParams.delete('type');
-        window.history.replaceState({}, '', url);
-    }
+function switchTab(tab) {
+    document.querySelectorAll('.tab-content').forEach(el => el.classList.remove('active'));
+    document.querySelectorAll('.tab-btn').forEach(el => el.classList.remove('active'));
+    document.getElementById('tab-' + tab).classList.add('active');
+    event.target.closest('.tab-btn').classList.add('active');
+    const url = new URL(window.location);
+    url.searchParams.set('tab', tab);
+    window.history.pushState({}, '', url);
+}
 
-    // AUTO-SEARCH (Medicines)
-    const medSearchInput = document.getElementById('medSearchInput');
-    if (medSearchInput) {
-        medSearchInput.addEventListener('input', function() {
-            const q = this.value.toLowerCase().trim();
-            const rows = document.querySelectorAll('#medTableBody .med-row');
-            const info = document.getElementById('medSearchInfo');
-            const countEl = document.getElementById('medSearchCount');
-            const noResults = document.getElementById('medNoResults');
-            let visible = 0;
-            
-            rows.forEach(row => {
-                const match = row.dataset.search.includes(q);
-                row.style.display = match ? '' : 'none';
-                if (match) visible++;
-            });
-            
-            if (q.length > 0) {
-                info.style.display = 'inline-flex';
-                countEl.textContent = visible;
-            } else {
-                info.style.display = 'none';
-            }
-            
-            if (noResults) noResults.style.display = visible === 0 ? '' : 'none';
-        });
-    }
-
-    // AUTO-SEARCH (Equipment)
-    const equipSearchInput = document.getElementById('equipSearchInput');
-    if (equipSearchInput) {
-        equipSearchInput.addEventListener('input', function() {
-            const q = this.value.toLowerCase().trim();
-            const rows = document.querySelectorAll('#equipTableBody .equip-row');
-            const info = document.getElementById('equipSearchInfo');
-            const countEl = document.getElementById('equipSearchCount');
-            const noResults = document.getElementById('equipNoResults');
-            let visible = 0;
-            
-            rows.forEach(row => {
-                const match = row.dataset.search.includes(q);
-                row.style.display = match ? '' : 'none';
-                if (match) visible++;
-            });
-            
-            if (q.length > 0) {
-                info.style.display = 'inline-flex';
-                countEl.textContent = visible;
-            } else {
-                info.style.display = 'none';
-            }
-            
-            if (noResults) noResults.style.display = visible === 0 ? '' : 'none';
-        });
-    }
-
-    // SCROLL BUTTONS
-    function scrollMedTable(direction) {
-        const wrap = document.getElementById('medTableWrap');
-        if (!wrap) return;
-        wrap.scrollBy({ left: direction === 'left' ? -300 : 300, behavior: 'smooth' });
-    }
+// Medicine search
+(function() {
+    const input = document.getElementById('medSearchInput');
+    if (!input) return;
+    const rows = document.querySelectorAll('.med-row');
+    const noResults = document.getElementById('medNoResults');
+    const searchInfo = document.getElementById('medSearchInfo');
+    const searchCount = document.getElementById('medSearchCount');
+    const countDisplay = document.getElementById('medCountDisplay');
+    const totalCount = rows.length;
     
-    function scrollEquipTable(direction) {
-        const wrap = document.getElementById('equipTableWrap');
-        if (!wrap) return;
-        wrap.scrollBy({ left: direction === 'left' ? -300 : 300, behavior: 'smooth' });
-    }
+    input.addEventListener('input', function() {
+        const query = this.value.toLowerCase().trim();
+        let visibleCount = 0;
+        
+        rows.forEach(row => {
+            const searchData = row.getAttribute('data-search') || '';
+            if (query === '' || searchData.includes(query)) {
+                row.style.display = '';
+                visibleCount++;
+            } else {
+                row.style.display = 'none';
+            }
+        });
+        
+        if (query === '') {
+            searchInfo.style.display = 'none';
+            countDisplay.innerHTML = '(<strong>' + totalCount + '</strong> unique)';
+            noResults.style.display = 'none';
+        } else {
+            searchInfo.style.display = 'inline-block';
+            searchCount.textContent = visibleCount;
+            countDisplay.innerHTML = '(<strong>' + visibleCount + '</strong> of ' + totalCount + ')';
+            noResults.style.display = visibleCount === 0 ? '' : 'none';
+        }
+    });
+})();
 
-    console.log('%c💊 Braick - Inventory V12', 'font-size:16px; font-weight:bold; color:#0B5ED7;');
-    console.log('%c📊 Low Stock: <?= $med_low_stock ?> (low=<?= $med_low_only ?> + out=<?= $med_out_count ?>)', 'font-size:13px; color:#F59E0B; font-weight:bold;');
-    console.log('%c✅ V12: Low Stock = Low + Out (sawa na low_stock.php)', 'font-size:13px; color:#34D399;');
+// Equipment search
+(function() {
+    const input = document.getElementById('equipSearchInput');
+    if (!input) return;
+    const rows = document.querySelectorAll('.equip-row');
+    const noResults = document.getElementById('equipNoResults');
+    const searchInfo = document.getElementById('equipSearchInfo');
+    const searchCount = document.getElementById('equipSearchCount');
+    const countDisplay = document.getElementById('equipCountDisplay');
+    const totalCount = rows.length;
+    
+    input.addEventListener('input', function() {
+        const query = this.value.toLowerCase().trim();
+        let visibleCount = 0;
+        
+        rows.forEach(row => {
+            const searchData = row.getAttribute('data-search') || '';
+            if (query === '' || searchData.includes(query)) {
+                row.style.display = '';
+                visibleCount++;
+            } else {
+                row.style.display = 'none';
+            }
+        });
+        
+        if (query === '') {
+            searchInfo.style.display = 'none';
+            countDisplay.innerHTML = '(<strong>' + totalCount + '</strong> unique)';
+            noResults.style.display = 'none';
+        } else {
+            searchInfo.style.display = 'inline-block';
+            searchCount.textContent = visibleCount;
+            countDisplay.innerHTML = '(<strong>' + visibleCount + '</strong> of ' + totalCount + ')';
+            noResults.style.display = visibleCount === 0 ? '' : 'none';
+        }
+    });
+})();
+
+// Table scroll
+function scrollMedTable(direction) {
+    const wrap = document.getElementById('medTableWrap');
+    if (!wrap) return;
+    const amount = 300;
+    wrap.scrollBy({ left: direction === 'left' ? -amount : amount, behavior: 'smooth' });
+}
+function scrollEquipTable(direction) {
+    const wrap = document.getElementById('equipTableWrap');
+    if (!wrap) return;
+    const amount = 300;
+    wrap.scrollBy({ left: direction === 'left' ? -amount : amount, behavior: 'smooth' });
+}
+
+// Auto-hide message
+setTimeout(function() {
+    const msg = document.getElementById('messageBox');
+    if (msg) msg.style.display = 'none';
+}, 5000);
 </script>
 </body>
 </html>

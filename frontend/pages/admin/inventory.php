@@ -1,11 +1,12 @@
 <?php
 // ================================================================
 // FILE: frontend/pages/admin/inventory.php
-// ADMIN - COMPLETE INVENTORY V12
-// ✅ V12: View Modal inaonyesha BATCHES TABLE yenye Edit + Delete buttons
-// ✅ V12: Edit/Delete kutoka View Modal zinafanya kazi
+// ADMIN - COMPLETE INVENTORY V13
+// ✅ V13: Soft-delete — Zero-qty batches → HIDDEN (NOT deleted)
+// ✅ V13: View modal inaonyesha batches ZOTE (hata hidden) + badge
+// ✅ V13: Dawa inaweza kurudishwa (restore) ikiwa itahitajika
+// ✅ V12: View Modal inaonyesha BATCHES TABLE yenye Edit + Hide buttons
 // ✅ V11: ONE reorder_level per medicine/equipment (from first batch)
-// ✅ V11: Batches zenye quantity <= 0 ZINAFUTWA kabisa kwenye database
 // ✅ V11: Low stock = Total Qty <= single reorder_level
 // ✅ V11: Admin edit reorder_level -> ina-update batches ZOTE
 // ✅ GROUP BY name + unit + branch
@@ -99,18 +100,42 @@ try {
 }
 
 // ================================================================
-// ✅ V11: AUTO-DELETE batches with quantity <= 0
+// ✅ V13: SOFT-DELETE — Zero-qty batches → HIDDEN (NOT deleted)
+// Dawa inabaki kwenye DB (inaweza ku-search wakati wa ku-add)
+// Haionekani kwenye inventory list (hidden)
 // ================================================================
 try {
     if ($filter_by_branch && $filter_branch_id > 0) {
-        $stmt = $db->prepare("DELETE FROM medications_inventory WHERE quantity <= 0 AND branch_id = ?");
+        $stmt = $db->prepare("
+            UPDATE medications_inventory 
+            SET status = 'hidden', quantity = 0 
+            WHERE quantity <= 0 
+              AND branch_id = ? 
+              AND status NOT IN ('hidden', 'inactive')
+        ");
         $stmt->execute([$filter_branch_id]);
         
-        $stmt = $db->prepare("DELETE FROM medical_equipment WHERE quantity <= 0 AND branch_id = ?");
+        $stmt = $db->prepare("
+            UPDATE medical_equipment 
+            SET status = 'hidden', quantity = 0 
+            WHERE quantity <= 0 
+              AND branch_id = ? 
+              AND status NOT IN ('hidden', 'inactive')
+        ");
         $stmt->execute([$filter_branch_id]);
     } else {
-        $db->exec("DELETE FROM medications_inventory WHERE quantity <= 0");
-        $db->exec("DELETE FROM medical_equipment WHERE quantity <= 0");
+        $db->exec("
+            UPDATE medications_inventory 
+            SET status = 'hidden', quantity = 0 
+            WHERE quantity <= 0 
+              AND status NOT IN ('hidden', 'inactive')
+        ");
+        $db->exec("
+            UPDATE medical_equipment 
+            SET status = 'hidden', quantity = 0 
+            WHERE quantity <= 0 
+              AND status NOT IN ('hidden', 'inactive')
+        ");
     }
 } catch (Exception $e) {}
 
@@ -129,7 +154,7 @@ function updateAllBatchesReorderLevelAdmin($db, $item_name, $item_type, $branch_
             SET reorder_level = ? 
             WHERE {$name_col} = ? 
               AND branch_id = ?
-              AND quantity > 0
+              AND status != 'hidden'
         ");
         $stmt->execute([$new_reorder, $item_name, $branch_id]);
         return $stmt->rowCount();
@@ -290,8 +315,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $_SESSION['inventory_message_type'] = 'success';
                 
                 if ($return_to_view) {
-                    // Rudisha kwenye view modal
-                    $stmt = $db->prepare("SELECT MIN(id) as first_id FROM medications_inventory WHERE medication_name = ? AND branch_id = ? AND quantity > 0");
+                    $stmt = $db->prepare("SELECT MIN(id) as first_id FROM medications_inventory WHERE medication_name = ? AND branch_id = ? AND status != 'hidden'");
                     $stmt->execute([$medication_name, $batch_branch]);
                     $first = $stmt->fetch(PDO::FETCH_ASSOC);
                     $view_id = ($first && $first['first_id']) ? $first['first_id'] : $id;
@@ -352,7 +376,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $_SESSION['inventory_message_type'] = 'success';
                 
                 if ($return_to_view) {
-                    $stmt = $db->prepare("SELECT MIN(id) as first_id FROM medical_equipment WHERE equipment_name = ? AND branch_id = ? AND quantity > 0");
+                    $stmt = $db->prepare("SELECT MIN(id) as first_id FROM medical_equipment WHERE equipment_name = ? AND branch_id = ? AND status != 'hidden'");
                     $stmt->execute([$equipment_name, $batch_branch]);
                     $first = $stmt->fetch(PDO::FETCH_ASSOC);
                     $view_id = ($first && $first['first_id']) ? $first['first_id'] : $id;
@@ -365,6 +389,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         } else { $message = implode('<br>', $errors); $message_type = 'error'; }
     }
     
+    // ✅ V13: HIDE MEDICINE (not delete)
     if ($action === 'delete_medicine') {
         $id = (int)($_POST['id'] ?? 0);
         $confirmed = isset($_POST['confirmed']) ? (int)$_POST['confirmed'] : 0;
@@ -372,21 +397,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         
         if ($confirmed == 1 && $id > 0) {
             try {
-                // Pata jina kabla ya kufuta (kwa view redirect)
                 $stmt = $db->prepare("SELECT medication_name, branch_id FROM medications_inventory WHERE id = ?");
                 $stmt->execute([$id]);
                 $row = $stmt->fetch(PDO::FETCH_ASSOC);
                 $med_name = $row['medication_name'] ?? '';
                 $batch_branch = $row['branch_id'] ?? $user_branch_id;
                 
-                $stmt = $db->prepare("DELETE FROM medications_inventory WHERE id = ?");
+                $stmt = $db->prepare("UPDATE medications_inventory SET status = 'hidden', quantity = 0, updated_at = NOW() WHERE id = ?");
                 $stmt->execute([$id]);
                 
-                $_SESSION['inventory_message'] = "✅ Medicine batch deleted successfully!";
+                $_SESSION['inventory_message'] = "✅ Medicine batch hidden (not deleted).";
                 $_SESSION['inventory_message_type'] = 'success';
                 
                 if ($return_to_view && !empty($med_name)) {
-                    $stmt = $db->prepare("SELECT MIN(id) as first_id FROM medications_inventory WHERE medication_name = ? AND branch_id = ? AND quantity > 0");
+                    $stmt = $db->prepare("SELECT MIN(id) as first_id FROM medications_inventory WHERE medication_name = ? AND branch_id = ? AND status != 'hidden'");
                     $stmt->execute([$med_name, $batch_branch]);
                     $first = $stmt->fetch(PDO::FETCH_ASSOC);
                     if ($first && $first['first_id']) {
@@ -401,6 +425,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
     }
     
+    // ✅ V13: HIDE EQUIPMENT (not delete)
     if ($action === 'delete_equipment') {
         $id = (int)($_POST['id'] ?? 0);
         $confirmed = isset($_POST['confirmed']) ? (int)$_POST['confirmed'] : 0;
@@ -414,14 +439,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $equip_name = $row['equipment_name'] ?? '';
                 $batch_branch = $row['branch_id'] ?? $user_branch_id;
                 
-                $stmt = $db->prepare("DELETE FROM medical_equipment WHERE id = ?");
+                $stmt = $db->prepare("UPDATE medical_equipment SET status = 'hidden', quantity = 0, updated_at = NOW() WHERE id = ?");
                 $stmt->execute([$id]);
                 
-                $_SESSION['inventory_message'] = "✅ Equipment batch deleted successfully!";
+                $_SESSION['inventory_message'] = "✅ Equipment batch hidden (not deleted).";
                 $_SESSION['inventory_message_type'] = 'success';
                 
                 if ($return_to_view && !empty($equip_name)) {
-                    $stmt = $db->prepare("SELECT MIN(id) as first_id FROM medical_equipment WHERE equipment_name = ? AND branch_id = ? AND quantity > 0");
+                    $stmt = $db->prepare("SELECT MIN(id) as first_id FROM medical_equipment WHERE equipment_name = ? AND branch_id = ? AND status != 'hidden'");
                     $stmt->execute([$equip_name, $batch_branch]);
                     $first = $stmt->fetch(PDO::FETCH_ASSOC);
                     if ($first && $first['first_id']) {
@@ -436,7 +461,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
     }
     
-    // ✅ V12: GET VIEW BATCHES DATA - table ya batches zote
+    // ✅ V13: GET VIEW BATCHES DATA — inaonyesha batches ZOTE (hata hidden)
     if ($action === 'get_view_batches_data') {
         $id = (int)($_POST['id'] ?? 0);
         $view_type = $_POST['type'] ?? 'medicine';
@@ -455,8 +480,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         SELECT m.*, u.full_name as added_by_full_name
                         FROM medications_inventory m
                         LEFT JOIN users u ON m.added_by = u.id
-                        WHERE m.medication_name = ? AND m.branch_id = ? AND m.quantity > 0
-                        ORDER BY m.expiry_date ASC, m.id ASC
+                        WHERE m.medication_name = ? AND m.branch_id = ?
+                        ORDER BY 
+                            CASE WHEN m.status = 'hidden' THEN 1 ELSE 0 END ASC,
+                            m.expiry_date ASC, m.id ASC
                     ");
                     $stmt->execute([$med_name, $branch_id]);
                     $batches = $stmt->fetchAll(PDO::FETCH_ASSOC);
@@ -499,7 +526,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         <h4 style="font-size:0.9rem;font-weight:700;margin-bottom:10px;display:flex;align-items:center;gap:8px;">
                             <i class="fas fa-layer-group" style="color:#0B5ED7;"></i>
                             All Batches (<?= count($batches) ?>)
-                            <span style="font-size:0.65rem;color:#64748B;font-weight:500;">(zero-qty batches auto-deleted)</span>
+                            <span style="font-size:0.65rem;color:#64748B;font-weight:500;">(zero-qty batches marked as HIDDEN, not deleted)</span>
                         </h4>
                         
                         <div style="overflow-x:auto;border-radius:10px;border:2px solid #E2E8F0;">
@@ -527,9 +554,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                             $bstatus = $batch['status'] ?? 'inactive';
                                             $bis_expired = (!empty($bexpiry) && $bexpiry !== '0000-00-00' && strtotime($bexpiry) < strtotime('today'));
                                             $bvalid = ($bqty > 0 && $bstatus === 'active' && !$bis_expired);
+                                            $bis_hidden = ($bstatus === 'hidden');
                                             $expiring = (!$bis_expired && !empty($bexpiry) && $bexpiry !== '0000-00-00' && strtotime($bexpiry) <= strtotime('+30 days'));
                                         ?>
-                                        <tr style="border-bottom:1px solid #E2E8F0;">
+                                        <tr style="border-bottom:1px solid #E2E8F0;<?= $bis_hidden ? 'background:#F9FAFB;opacity:0.75;' : '' ?>">
                                             <td style="padding:10px 8px;font-weight:700;color:#64748B;text-align:center;"><?= $bIdx++ ?></td>
                                             <td style="padding:10px 8px;">
                                                 <span style="background:#E8F0FE;color:#0B5ED7;padding:3px 10px;border-radius:8px;font-weight:700;font-size:0.72rem;font-family:'JetBrains Mono',monospace;">
@@ -549,10 +577,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                                 <?php endif; ?>
                                             </td>
                                             <td style="padding:10px 8px;text-align:center;">
-                                                <span style="padding:3px 10px;border-radius:12px;font-size:0.65rem;font-weight:700;text-transform:uppercase;<?= $bvalid ? 'background:#D1FAE5;color:#059669;' : 'background:#FEE2E2;color:#DC2626;' ?>">
-                                                    <i class="fas <?= $bvalid ? 'fa-circle-check' : 'fa-circle-xmark' ?>"></i>
-                                                    <?= $bvalid ? 'Valid' : ($bis_expired ? 'Expired' : 'Inactive') ?>
-                                                </span>
+                                                <?php if ($bis_hidden): ?>
+                                                    <span style="padding:3px 10px;border-radius:12px;font-size:0.65rem;font-weight:700;text-transform:uppercase;background:#F3F4F6;color:#6B7280;border:1px solid rgba(107,114,128,0.3);">
+                                                        <i class="fas fa-eye-slash"></i> Hidden
+                                                    </span>
+                                                <?php else: ?>
+                                                    <span style="padding:3px 10px;border-radius:12px;font-size:0.65rem;font-weight:700;text-transform:uppercase;<?= $bvalid ? 'background:#D1FAE5;color:#059669;' : 'background:#FEE2E2;color:#DC2626;' ?>">
+                                                        <i class="fas <?= $bvalid ? 'fa-circle-check' : 'fa-circle-xmark' ?>"></i>
+                                                        <?= $bvalid ? 'Valid' : ($bis_expired ? 'Expired' : 'Inactive') ?>
+                                                    </span>
+                                                <?php endif; ?>
                                             </td>
                                             <td style="padding:10px 8px;text-align:center;color:#DC2626;font-weight:700;">TSh <?= number_format($batch['unit_cost'] ?? 0) ?></td>
                                             <td style="padding:10px 8px;text-align:center;color:#059669;font-weight:700;">TSh <?= number_format($batch['selling_price'] ?? 0) ?></td>
@@ -565,16 +599,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                             </td>
                                             <td style="padding:10px 8px;text-align:center;">
                                                 <div style="display:flex;gap:4px;justify-content:center;">
-                                                    <button onclick="openEditFromView(<?= $batch['id'] ?>, 'medicine')" 
-                                                            style="padding:5px 10px;border-radius:6px;font-size:0.65rem;font-weight:700;border:none;cursor:pointer;color:white;background:linear-gradient(135deg,#D97706,#B45309);display:inline-flex;align-items:center;gap:3px;height:26px;"
-                                                            title="Edit batch">
-                                                        <i class="fas fa-edit"></i> Edit
-                                                    </button>
-                                                    <button onclick="openDeleteFromView(<?= $batch['id'] ?>, '<?= htmlspecialchars(addslashes($med_name)) ?>', 'medicine')" 
-                                                            style="padding:5px 10px;border-radius:6px;font-size:0.65rem;font-weight:700;border:none;cursor:pointer;color:white;background:linear-gradient(135deg,#DC2626,#991B1B);display:inline-flex;align-items:center;gap:3px;height:26px;"
-                                                            title="Delete batch">
-                                                        <i class="fas fa-trash"></i> Delete
-                                                    </button>
+                                                    <?php if (!$bis_hidden): ?>
+                                                        <button onclick="openEditFromView(<?= $batch['id'] ?>, 'medicine')" 
+                                                                style="padding:5px 10px;border-radius:6px;font-size:0.65rem;font-weight:700;border:none;cursor:pointer;color:white;background:linear-gradient(135deg,#D97706,#B45309);display:inline-flex;align-items:center;gap:3px;height:26px;"
+                                                                title="Edit batch">
+                                                            <i class="fas fa-edit"></i> Edit
+                                                        </button>
+                                                        <button onclick="openDeleteFromView(<?= $batch['id'] ?>, '<?= htmlspecialchars(addslashes($med_name)) ?>', 'medicine')" 
+                                                                style="padding:5px 10px;border-radius:6px;font-size:0.65rem;font-weight:700;border:none;cursor:pointer;color:white;background:linear-gradient(135deg,#6B7280,#4B5563);display:inline-flex;align-items:center;gap:3px;height:26px;"
+                                                                title="Hide batch">
+                                                            <i class="fas fa-eye-slash"></i> Hide
+                                                        </button>
+                                                    <?php else: ?>
+                                                        <span style="font-size:0.65rem;color:#94A3B8;font-style:italic;">Hidden</span>
+                                                    <?php endif; ?>
                                                 </div>
                                             </td>
                                         </tr>
@@ -598,8 +636,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         SELECT e.*, u.full_name as added_by_full_name
                         FROM medical_equipment e
                         LEFT JOIN users u ON e.added_by = u.id
-                        WHERE e.equipment_name = ? AND e.branch_id = ? AND e.quantity > 0
-                        ORDER BY e.expiry_date ASC, e.id ASC
+                        WHERE e.equipment_name = ? AND e.branch_id = ?
+                        ORDER BY 
+                            CASE WHEN e.status = 'hidden' THEN 1 ELSE 0 END ASC,
+                            e.expiry_date ASC, e.id ASC
                     ");
                     $stmt->execute([$equip_name, $branch_id]);
                     $batches = $stmt->fetchAll(PDO::FETCH_ASSOC);
@@ -642,7 +682,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         <h4 style="font-size:0.9rem;font-weight:700;margin-bottom:10px;display:flex;align-items:center;gap:8px;">
                             <i class="fas fa-layer-group" style="color:#7C3AED;"></i>
                             All Batches (<?= count($batches) ?>)
-                            <span style="font-size:0.65rem;color:#64748B;font-weight:500;">(zero-qty batches auto-deleted)</span>
+                            <span style="font-size:0.65rem;color:#64748B;font-weight:500;">(zero-qty batches marked as HIDDEN, not deleted)</span>
                         </h4>
                         
                         <div style="overflow-x:auto;border-radius:10px;border:2px solid #E2E8F0;">
@@ -670,9 +710,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                             $bstatus = $batch['status'] ?? 'inactive';
                                             $bis_expired = (!empty($bexpiry) && $bexpiry !== '0000-00-00' && strtotime($bexpiry) < strtotime('today'));
                                             $bvalid = ($bqty > 0 && $bstatus === 'active' && !$bis_expired);
+                                            $bis_hidden = ($bstatus === 'hidden');
                                             $expiring = (!$bis_expired && !empty($bexpiry) && $bexpiry !== '0000-00-00' && strtotime($bexpiry) <= strtotime('+30 days'));
                                         ?>
-                                        <tr style="border-bottom:1px solid #E2E8F0;">
+                                        <tr style="border-bottom:1px solid #E2E8F0;<?= $bis_hidden ? 'background:#F9FAFB;opacity:0.75;' : '' ?>">
                                             <td style="padding:10px 8px;font-weight:700;color:#64748B;text-align:center;"><?= $bIdx++ ?></td>
                                             <td style="padding:10px 8px;">
                                                 <span style="background:#EDE9FE;color:#7C3AED;padding:3px 10px;border-radius:8px;font-weight:700;font-size:0.72rem;font-family:'JetBrains Mono',monospace;">
@@ -692,10 +733,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                                 <?php endif; ?>
                                             </td>
                                             <td style="padding:10px 8px;text-align:center;">
-                                                <span style="padding:3px 10px;border-radius:12px;font-size:0.65rem;font-weight:700;text-transform:uppercase;<?= $bvalid ? 'background:#D1FAE5;color:#059669;' : 'background:#FEE2E2;color:#DC2626;' ?>">
-                                                    <i class="fas <?= $bvalid ? 'fa-circle-check' : 'fa-circle-xmark' ?>"></i>
-                                                    <?= $bvalid ? 'Valid' : ($bis_expired ? 'Expired' : 'Inactive') ?>
-                                                </span>
+                                                <?php if ($bis_hidden): ?>
+                                                    <span style="padding:3px 10px;border-radius:12px;font-size:0.65rem;font-weight:700;text-transform:uppercase;background:#F3F4F6;color:#6B7280;border:1px solid rgba(107,114,128,0.3);">
+                                                        <i class="fas fa-eye-slash"></i> Hidden
+                                                    </span>
+                                                <?php else: ?>
+                                                    <span style="padding:3px 10px;border-radius:12px;font-size:0.65rem;font-weight:700;text-transform:uppercase;<?= $bvalid ? 'background:#D1FAE5;color:#059669;' : 'background:#FEE2E2;color:#DC2626;' ?>">
+                                                        <i class="fas <?= $bvalid ? 'fa-circle-check' : 'fa-circle-xmark' ?>"></i>
+                                                        <?= $bvalid ? 'Valid' : ($bis_expired ? 'Expired' : 'Inactive') ?>
+                                                    </span>
+                                                <?php endif; ?>
                                             </td>
                                             <td style="padding:10px 8px;text-align:center;color:#DC2626;font-weight:700;">TSh <?= number_format($batch['unit_cost'] ?? 0) ?></td>
                                             <td style="padding:10px 8px;text-align:center;color:#059669;font-weight:700;">TSh <?= number_format($batch['selling_price'] ?? 0) ?></td>
@@ -708,16 +755,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                             </td>
                                             <td style="padding:10px 8px;text-align:center;">
                                                 <div style="display:flex;gap:4px;justify-content:center;">
-                                                    <button onclick="openEditFromView(<?= $batch['id'] ?>, 'equipment')" 
-                                                            style="padding:5px 10px;border-radius:6px;font-size:0.65rem;font-weight:700;border:none;cursor:pointer;color:white;background:linear-gradient(135deg,#D97706,#B45309);display:inline-flex;align-items:center;gap:3px;height:26px;"
-                                                            title="Edit batch">
-                                                        <i class="fas fa-edit"></i> Edit
-                                                    </button>
-                                                    <button onclick="openDeleteFromView(<?= $batch['id'] ?>, '<?= htmlspecialchars(addslashes($equip_name)) ?>', 'equipment')" 
-                                                            style="padding:5px 10px;border-radius:6px;font-size:0.65rem;font-weight:700;border:none;cursor:pointer;color:white;background:linear-gradient(135deg,#DC2626,#991B1B);display:inline-flex;align-items:center;gap:3px;height:26px;"
-                                                            title="Delete batch">
-                                                        <i class="fas fa-trash"></i> Delete
-                                                    </button>
+                                                    <?php if (!$bis_hidden): ?>
+                                                        <button onclick="openEditFromView(<?= $batch['id'] ?>, 'equipment')" 
+                                                                style="padding:5px 10px;border-radius:6px;font-size:0.65rem;font-weight:700;border:none;cursor:pointer;color:white;background:linear-gradient(135deg,#D97706,#B45309);display:inline-flex;align-items:center;gap:3px;height:26px;"
+                                                                title="Edit batch">
+                                                            <i class="fas fa-edit"></i> Edit
+                                                        </button>
+                                                        <button onclick="openDeleteFromView(<?= $batch['id'] ?>, '<?= htmlspecialchars(addslashes($equip_name)) ?>', 'equipment')" 
+                                                                style="padding:5px 10px;border-radius:6px;font-size:0.65rem;font-weight:700;border:none;cursor:pointer;color:white;background:linear-gradient(135deg,#6B7280,#4B5563);display:inline-flex;align-items:center;gap:3px;height:26px;"
+                                                                title="Hide batch">
+                                                            <i class="fas fa-eye-slash"></i> Hide
+                                                        </button>
+                                                    <?php else: ?>
+                                                        <span style="font-size:0.65rem;color:#94A3B8;font-style:italic;">Hidden</span>
+                                                    <?php endif; ?>
                                                 </div>
                                             </td>
                                         </tr>
@@ -823,6 +874,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             <select name="status" class="form-control">
                                 <option value="active" <?= $edit_data['status'] == 'active' ? 'selected' : '' ?>>Active</option>
                                 <option value="inactive" <?= $edit_data['status'] == 'inactive' ? 'selected' : '' ?>>Inactive</option>
+                                <option value="hidden" <?= $edit_data['status'] == 'hidden' ? 'selected' : '' ?>>Hidden</option>
                             </select>
                         </div>
                     </div>
@@ -926,6 +978,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             <select name="status" class="form-control">
                                 <option value="active" <?= $edit_data['status'] == 'active' ? 'selected' : '' ?>>Active</option>
                                 <option value="inactive" <?= $edit_data['status'] == 'inactive' ? 'selected' : '' ?>>Inactive</option>
+                                <option value="hidden" <?= $edit_data['status'] == 'hidden' ? 'selected' : '' ?>>Hidden</option>
                             </select>
                         </div>
                     </div>
@@ -953,9 +1006,6 @@ if (isset($_SESSION['inventory_message'])) {
 // ================================================================
 $auto_view_id = isset($_GET['view']) ? (int)$_GET['view'] : 0;
 $auto_view_type = isset($_GET['view_type']) ? $_GET['view_type'] : 'medicine';
-if ($auto_view_id > 0 && !isset($_GET['view_type'])) {
-    $auto_view_type = ($active_tab === 'equipment' || (isset($_GET['tab']) && $_GET['tab'] === 'equipment')) ? 'equipment' : 'medicine';
-}
 
 // ================================================================
 // HANDLE "MANAGE" PAGE
@@ -1013,7 +1063,7 @@ try {
 } catch (Exception $e) { $branches = []; }
 
 // ================================================================
-// MEDICINES QUERY
+// MEDICINES QUERY — EXCLUDE hidden
 // ================================================================
 $med_query = "
     SELECT 
@@ -1050,7 +1100,7 @@ $med_query = "
     FROM medications_inventory m
     LEFT JOIN users u ON m.added_by = u.id
     LEFT JOIN branches b ON m.branch_id = b.id
-    WHERE 1=1
+    WHERE m.status != 'hidden'
 ";
 
 $med_params = [];
@@ -1070,7 +1120,6 @@ $stmt = $db->prepare($med_query);
 $stmt->execute($med_params);
 $medicines = $stmt->fetchAll();
 
-// ✅ V11: ONE reorder_level per medicine
 foreach ($medicines as &$med) {
     $med['total_reorder_level'] = (int)($med['reorder_level'] ?? 0);
     $med['active_batch_count'] = 0;
@@ -1125,7 +1174,7 @@ if ($stock_filter === 'low' || $stock_filter === 'out') {
 }
 
 // ================================================================
-// EQUIPMENT QUERY
+// EQUIPMENT QUERY — EXCLUDE hidden
 // ================================================================
 $equip_query = "
     SELECT 
@@ -1162,7 +1211,7 @@ $equip_query = "
     FROM medical_equipment e
     LEFT JOIN users u ON e.added_by = u.id
     LEFT JOIN branches b ON e.branch_id = b.id
-    WHERE 1=1
+    WHERE e.status != 'hidden'
 ";
 
 $equip_params = [];
@@ -1182,7 +1231,6 @@ $stmt = $db->prepare($equip_query);
 $stmt->execute($equip_params);
 $equipment = $stmt->fetchAll();
 
-// ✅ V11: ONE reorder_level per equipment
 foreach ($equipment as &$eq) {
     $eq['total_reorder_level'] = (int)($eq['reorder_level'] ?? 0);
     $eq['active_batch_count'] = 0;
@@ -1237,7 +1285,7 @@ if ($stock_filter === 'low' || $stock_filter === 'out') {
 }
 
 // ================================================================
-// STATISTICS
+// STATISTICS — EXCLUDE hidden
 // ================================================================
 $stats_branch_condition = "";
 $stats_params = [];
@@ -1262,7 +1310,7 @@ $sql = "
         SUM(CASE WHEN m.status = 'active' AND (m.expiry_date IS NULL OR m.expiry_date >= CURDATE() OR m.expiry_date = '0000-00-00') THEN m.quantity ELSE 0 END) as total_qty,
         MIN(m.reorder_level) as single_reorder_level
     FROM medications_inventory m
-    WHERE 1=1 $stats_branch_condition
+    WHERE m.status != 'hidden' $stats_branch_condition
     GROUP BY m.medication_name, m.branch_id
 ";
 $stmt = $db->prepare($sql); $stmt->execute($stats_params); $all_med_groups = $stmt->fetchAll();
@@ -1279,10 +1327,10 @@ foreach ($all_med_groups as $g) {
 $sql = "SELECT COUNT(DISTINCT medication_name) as count FROM medications_inventory WHERE expiry_date IS NOT NULL AND expiry_date != '0000-00-00' AND expiry_date BETWEEN CURDATE() AND DATE_ADD(CURDATE(), INTERVAL 30 DAY) AND status = 'active' $stats_branch_condition";
 $stmt = $db->prepare($sql); $stmt->execute($stats_params); $med_expiring = $stmt->fetch()['count'] ?? 0;
 
-$sql = "SELECT COUNT(DISTINCT medication_name) as count FROM medications_inventory WHERE expiry_date IS NOT NULL AND expiry_date != '0000-00-00' AND expiry_date < CURDATE() $stats_branch_condition";
+$sql = "SELECT COUNT(DISTINCT medication_name) as count FROM medications_inventory WHERE expiry_date IS NOT NULL AND expiry_date != '0000-00-00' AND expiry_date < CURDATE() AND status != 'hidden' $stats_branch_condition";
 $stmt = $db->prepare($sql); $stmt->execute($stats_params); $med_expired = $stmt->fetch()['count'] ?? 0;
 
-$sql = "SELECT COUNT(DISTINCT medication_name) as count FROM medications_inventory WHERE (status = 'inactive' OR (expiry_date IS NOT NULL AND expiry_date != '0000-00-00' AND expiry_date < CURDATE())) $stats_branch_condition";
+$sql = "SELECT COUNT(DISTINCT medication_name) as count FROM medications_inventory WHERE status != 'hidden' AND (status = 'inactive' OR (expiry_date IS NOT NULL AND expiry_date != '0000-00-00' AND expiry_date < CURDATE())) $stats_branch_condition";
 $stmt = $db->prepare($sql); $stmt->execute($stats_params); $med_inactive = $stmt->fetch()['count'] ?? 0;
 
 $sql = "SELECT COALESCE(SUM(quantity * selling_price), 0) as total_value FROM medications_inventory WHERE status = 'active' AND (expiry_date IS NULL OR expiry_date >= CURDATE() OR expiry_date = '0000-00-00') $stats_branch_condition";
@@ -1304,7 +1352,7 @@ $sql = "
         SUM(CASE WHEN e.status = 'active' AND (e.expiry_date IS NULL OR e.expiry_date >= CURDATE() OR e.expiry_date = '0000-00-00') THEN e.quantity ELSE 0 END) as total_qty,
         MIN(e.reorder_level) as single_reorder_level
     FROM medical_equipment e
-    WHERE 1=1 $stats_branch_condition
+    WHERE e.status != 'hidden' $stats_branch_condition
     GROUP BY e.equipment_name, e.branch_id
 ";
 $stmt = $db->prepare($sql); $stmt->execute($stats_params); $all_equip_groups = $stmt->fetchAll();
@@ -1321,10 +1369,10 @@ foreach ($all_equip_groups as $g) {
 $sql = "SELECT COUNT(DISTINCT equipment_name) as count FROM medical_equipment WHERE expiry_date IS NOT NULL AND expiry_date != '0000-00-00' AND expiry_date BETWEEN CURDATE() AND DATE_ADD(CURDATE(), INTERVAL 30 DAY) AND status = 'active' $stats_branch_condition";
 $stmt = $db->prepare($sql); $stmt->execute($stats_params); $equip_expiring = $stmt->fetch()['count'] ?? 0;
 
-$sql = "SELECT COUNT(DISTINCT equipment_name) as count FROM medical_equipment WHERE expiry_date IS NOT NULL AND expiry_date != '0000-00-00' AND expiry_date < CURDATE() $stats_branch_condition";
+$sql = "SELECT COUNT(DISTINCT equipment_name) as count FROM medical_equipment WHERE expiry_date IS NOT NULL AND expiry_date != '0000-00-00' AND expiry_date < CURDATE() AND status != 'hidden' $stats_branch_condition";
 $stmt = $db->prepare($sql); $stmt->execute($stats_params); $equip_expired = $stmt->fetch()['count'] ?? 0;
 
-$sql = "SELECT COUNT(DISTINCT equipment_name) as count FROM medical_equipment WHERE (status = 'inactive' OR (expiry_date IS NOT NULL AND expiry_date != '0000-00-00' AND expiry_date < CURDATE())) $stats_branch_condition";
+$sql = "SELECT COUNT(DISTINCT equipment_name) as count FROM medical_equipment WHERE status != 'hidden' AND (status = 'inactive' OR (expiry_date IS NOT NULL AND expiry_date != '0000-00-00' AND expiry_date < CURDATE())) $stats_branch_condition";
 $stmt = $db->prepare($sql); $stmt->execute($stats_params); $equip_inactive = $stmt->fetch()['count'] ?? 0;
 
 $sql = "SELECT COALESCE(SUM(quantity * selling_price), 0) as total_value FROM medical_equipment WHERE status = 'active' AND (expiry_date IS NULL OR expiry_date >= CURDATE() OR expiry_date = '0000-00-00') $stats_branch_condition";
@@ -1379,9 +1427,7 @@ include_once __DIR__ . '/../../components/admin_sidebar.php';
     .page-title .btn-back-green { background: var(--page-success); color: white; border: none; padding: 5px 16px; border-radius: 20px; font-size: 0.7rem; font-weight: 600; text-decoration: none; display: inline-flex; align-items: center; gap: 6px; }
     
     .page-subtitle { color: rgba(255,255,255,0.85); font-size: 0.8rem; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 2px; }
-    
     .header-badge { background: rgba(255,255,255,0.12); color: white; padding: 2px 10px; border-radius: 20px; font-size: 0.6rem; font-weight: 500; display: inline-flex; align-items: center; gap: 4px; }
-    
     .header-actions { display: flex; gap: 10px; flex-wrap: nowrap; align-items: center; }
     
     .btn-action-inv { display: inline-flex; align-items: center; justify-content: center; gap: 8px; padding: 10px 24px; border-radius: 8px; font-weight: 600; font-size: 0.82rem; border: none; cursor: pointer; text-decoration: none; color: white; height: 48px; min-width: 180px; white-space: nowrap; }
@@ -1440,18 +1486,15 @@ include_once __DIR__ . '/../../components/admin_sidebar.php';
     .table-scroll-container::-webkit-scrollbar-thumb { background: var(--page-primary); border-radius: 6px; border: 2px solid var(--page-bg-body); }
     
     .data-table { width: 100%; min-width: 1550px; border-collapse: separate; border-spacing: 0; font-size: 0.8rem; font-family: 'Inter', 'Segoe UI', sans-serif; }
-    
     .data-table thead th { position: sticky; top: 0; z-index: 10; background: linear-gradient(135deg, var(--page-primary), var(--page-primary-dark)); color: white; padding: 14px 14px; font-size: 0.68rem; text-transform: uppercase; letter-spacing: 0.06em; font-weight: 700; white-space: nowrap; text-align: left; border-right: 1px solid rgba(255, 255, 255, 0.12); box-shadow: 0 2px 4px rgba(0, 0, 0, 0.1); }
     .data-table thead th:last-child { border-right: none; text-align: center; }
     .data-table thead th:first-child { border-radius: 10px 0 0 0; }
     .data-table thead th:last-child { border-radius: 0 10px 0 0; }
-    
     .data-table tbody tr { transition: all 0.2s ease; background: var(--page-bg-card); }
     .data-table tbody tr:nth-child(even) { background: rgba(11, 94, 215, 0.03); }
     [data-theme="dark"] .data-table tbody tr:nth-child(even) { background: rgba(11, 94, 215, 0.08); }
     .data-table tbody tr:hover { background: linear-gradient(90deg, rgba(209, 250, 229, 0.5) 0%, rgba(209, 250, 229, 0.15) 100%) !important; box-shadow: inset 4px 0 0 var(--page-success); }
     [data-theme="dark"] .data-table tbody tr:hover { background: linear-gradient(90deg, rgba(26, 58, 42, 0.7) 0%, rgba(26, 58, 42, 0.3) 100%) !important; box-shadow: inset 4px 0 0 #34D399; }
-    
     .data-table td { padding: 13px 14px; border-bottom: 1px solid var(--page-border); color: var(--page-text-primary); vertical-align: middle; white-space: nowrap; font-size: 0.8rem; line-height: 1.4; transition: all 0.2s ease; }
     .data-table tbody tr:last-child td { border-bottom: none; }
     
@@ -1479,6 +1522,7 @@ include_once __DIR__ . '/../../components/admin_sidebar.php';
     .status-badge { padding: 5px 14px; border-radius: 20px; font-size: 0.68rem; font-weight: 700; display: inline-flex; align-items: center; gap: 4px; letter-spacing: 0.04em; text-transform: uppercase; white-space: nowrap; }
     .status-badge.active { background: var(--page-success-bg); color: var(--page-success); border: 1px solid rgba(5, 150, 105, 0.3); }
     .status-badge.inactive { background: var(--page-danger-bg); color: var(--page-danger); border: 1px solid rgba(220, 38, 38, 0.3); }
+    .status-badge.hidden { background: #F3F4F6; color: #6B7280; border: 1px solid rgba(107, 114, 128, 0.3); }
     
     .stock-badge { padding: 6px 14px; border-radius: 20px; font-size: 0.7rem; font-weight: 700; display: inline-flex; align-items: center; gap: 5px; letter-spacing: 0.02em; white-space: nowrap; }
     .stock-badge.ok { background: var(--page-success-bg); color: var(--page-success); border: 1px solid rgba(5, 150, 105, 0.3); }
@@ -1513,14 +1557,13 @@ include_once __DIR__ . '/../../components/admin_sidebar.php';
     [data-theme="dark"] .added-by-tag { background: #2D1B4E; color: #C4B5FD; border-color: rgba(196, 181, 253, 0.2); }
     
     .action-group { display: flex; flex-direction: row; gap: 6px; align-items: center; justify-content: center; flex-wrap: nowrap; }
-    
     .action-btn { padding: 8px 14px; border-radius: 8px; font-size: 0.72rem; font-weight: 700; border: none; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 5px; color: white; min-width: 72px; height: 34px; transition: all 0.25s ease; letter-spacing: 0.02em; box-shadow: 0 2px 6px rgba(0, 0, 0, 0.1); white-space: nowrap; }
     .action-btn.view { background: linear-gradient(135deg, var(--page-purple), #6D28D9); }
     .action-btn.view:hover { background: linear-gradient(135deg, #6D28D9, #5B21B6); transform: translateY(-2px); box-shadow: 0 6px 18px rgba(124, 58, 237, 0.5); color: white; }
     .action-btn.edit { background: linear-gradient(135deg, var(--page-warning), #B45309); }
     .action-btn.edit:hover { background: linear-gradient(135deg, #B45309, #92400E); transform: translateY(-2px); box-shadow: 0 6px 18px rgba(217, 119, 6, 0.5); color: white; }
-    .action-btn.delete { background: linear-gradient(135deg, var(--page-danger), #991B1B); }
-    .action-btn.delete:hover { background: linear-gradient(135deg, #991B1B, #7F1D1D); transform: translateY(-2px); box-shadow: 0 6px 18px rgba(220, 38, 38, 0.5); color: white; }
+    .action-btn.delete { background: linear-gradient(135deg, #6B7280, #4B5563); }
+    .action-btn.delete:hover { background: linear-gradient(135deg, #4B5563, #374151); transform: translateY(-2px); box-shadow: 0 6px 18px rgba(107, 114, 128, 0.5); color: white; }
     .action-btn:active { transform: translateY(0) scale(0.97); }
     .action-btn i { font-size: 0.78rem; }
     
@@ -1598,8 +1641,6 @@ include_once __DIR__ . '/../../components/admin_sidebar.php';
         .table-search-box { min-width: 100%; max-width: 100%; }
         .tabs-container { flex-direction: column; }
         .purchase-list-grid { grid-template-columns: 1fr; }
-        .btn-back-header { width: 100%; justify-content: center; }
-        .action-group { flex-wrap: wrap; }
     }
 </style>
 
@@ -2004,7 +2045,7 @@ include_once __DIR__ . '/../../components/admin_sidebar.php';
                                             <?php if (!empty($first_batch_id)): ?>
                                                 <button class="action-btn view" onclick="openViewModal(<?= (int)$first_batch_id ?>, 'medicine')"><i class="fas fa-eye"></i> View</button>
                                                 <button class="action-btn edit" onclick="openEditModal(<?= (int)$first_batch_id ?>, 'medicine', 0)"><i class="fas fa-edit"></i> Edit</button>
-                                                <button class="action-btn delete" onclick="openDeleteModal(<?= (int)$first_batch_id ?>, '<?= htmlspecialchars(addslashes($item['medication_name'])) ?>', 'medicine', 0)"><i class="fas fa-trash"></i> Delete</button>
+                                                <button class="action-btn delete" onclick="openDeleteModal(<?= (int)$first_batch_id ?>, '<?= htmlspecialchars(addslashes($item['medication_name'])) ?>', 'medicine', 0)"><i class="fas fa-eye-slash"></i> Hide</button>
                                             <?php endif; ?>
                                         </div>
                                     </td>
@@ -2270,7 +2311,7 @@ include_once __DIR__ . '/../../components/admin_sidebar.php';
                                             <?php if (!empty($first_batch_id)): ?>
                                                 <button class="action-btn view" onclick="openViewModal(<?= (int)$first_batch_id ?>, 'equipment')"><i class="fas fa-eye"></i> View</button>
                                                 <button class="action-btn edit" onclick="openEditModal(<?= (int)$first_batch_id ?>, 'equipment', 0)"><i class="fas fa-edit"></i> Edit</button>
-                                                <button class="action-btn delete" onclick="openDeleteModal(<?= (int)$first_batch_id ?>, '<?= htmlspecialchars(addslashes($item['equipment_name'])) ?>', 'equipment', 0)"><i class="fas fa-trash"></i> Delete</button>
+                                                <button class="action-btn delete" onclick="openDeleteModal(<?= (int)$first_batch_id ?>, '<?= htmlspecialchars(addslashes($item['equipment_name'])) ?>', 'equipment', 0)"><i class="fas fa-eye-slash"></i> Hide</button>
                                             <?php endif; ?>
                                         </div>
                                     </td>
@@ -2316,16 +2357,19 @@ include_once __DIR__ . '/../../components/admin_sidebar.php';
 <div class="modal-overlay" id="deleteModal">
     <div class="modal-content" style="max-width:480px;">
         <div class="modal-header">
-            <h3 class="modal-title" style="color:var(--page-danger);"><i class="fas fa-exclamation-triangle"></i> Delete Batch?</h3>
+            <h3 class="modal-title" style="color:#6B7280;"><i class="fas fa-eye-slash"></i> Hide Batch?</h3>
             <button class="modal-close" onclick="closeModal('deleteModal')">&times;</button>
         </div>
         <div style="text-align:center;padding:10px 0;">
-            <div style="font-size:3rem;color:var(--page-danger);margin-bottom:12px;"><i class="fas fa-trash"></i></div>
+            <div style="font-size:3rem;color:#6B7280;margin-bottom:12px;"><i class="fas fa-eye-slash"></i></div>
             <p style="font-size:0.95rem;color:var(--page-text-primary);margin-bottom:6px;">
-                Are you sure you want to delete this batch?
+                Are you sure you want to hide this batch?
             </p>
-            <p style="font-size:0.85rem;font-weight:700;color:var(--page-danger);" id="deleteItemName"></p>
-            <p style="font-size:0.75rem;color:var(--page-text-secondary);margin-top:10px;">This action cannot be undone.</p>
+            <p style="font-size:0.85rem;font-weight:700;color:#6B7280;" id="deleteItemName"></p>
+            <p style="font-size:0.75rem;color:var(--page-text-secondary);margin-top:10px;">
+                <i class="fas fa-info-circle" style="color:#0B5ED7;"></i>
+                Batch haitafutwa — itawekwa <strong>HIDDEN</strong>. Dawa itaonekana kwenye search ya ku-add purchase.
+            </p>
         </div>
         <form method="POST" id="deleteForm" style="margin-top:16px;">
             <input type="hidden" name="action" id="deleteActionInput" value="">
@@ -2334,7 +2378,7 @@ include_once __DIR__ . '/../../components/admin_sidebar.php';
             <input type="hidden" name="return_to_view" id="deleteReturnToView" value="0">
             <div class="form-actions" style="justify-content:center;">
                 <button type="button" class="btn-cancel" onclick="closeModal('deleteModal')"><i class="fas fa-times"></i> Cancel</button>
-                <button type="submit" class="btn-save" style="background:var(--page-danger);"><i class="fas fa-trash"></i> Delete</button>
+                <button type="submit" class="btn-save" style="background:#6B7280;"><i class="fas fa-eye-slash"></i> Hide</button>
             </div>
         </form>
     </div>
@@ -2352,11 +2396,8 @@ include_once __DIR__ . '/../../components/admin_sidebar.php';
     </div>
 </div>
 
-<!-- ✅ V12: JS -->
+<!-- ✅ V13: JS -->
 <script>
-    // ================================================================
-    // ✅ V12: OPEN VIEW MODAL - batches table yenye edit/delete
-    // ================================================================
     function openViewModal(id, type) {
         const modal = document.getElementById('viewModal');
         const content = document.getElementById('viewModalContent');
@@ -2373,37 +2414,20 @@ include_once __DIR__ . '/../../components/admin_sidebar.php';
         
         fetch(window.location.href, { method: 'POST', body: formData })
             .then(res => res.text())
-            .then(html => {
-                content.innerHTML = html;
-            })
-            .catch(err => {
-                content.innerHTML = '<p style="color:var(--page-danger);text-align:center;padding:20px;">Error loading batches</p>';
-            });
+            .then(html => { content.innerHTML = html; })
+            .catch(err => { content.innerHTML = '<p style="color:var(--page-danger);text-align:center;padding:20px;">Error loading batches</p>'; });
     }
     
-    // ================================================================
-    // ✅ V12: EDIT batch kutoka View Modal
-    // ================================================================
     function openEditFromView(batchId, type) {
         closeModal('viewModal');
-        setTimeout(() => {
-            openEditModal(batchId, type, 1);
-        }, 200);
+        setTimeout(() => { openEditModal(batchId, type, 1); }, 200);
     }
     
-    // ================================================================
-    // ✅ V12: DELETE batch kutoka View Modal
-    // ================================================================
     function openDeleteFromView(batchId, itemName, type) {
         closeModal('viewModal');
-        setTimeout(() => {
-            openDeleteModal(batchId, itemName, type, 1);
-        }, 200);
+        setTimeout(() => { openDeleteModal(batchId, itemName, type, 1); }, 200);
     }
     
-    // ================================================================
-    // OPEN EDIT MODAL (from table au from view)
-    // ================================================================
     function openEditModal(id, type, fromView) {
         const modal = document.getElementById('editModal');
         const content = document.getElementById('editModalContent');
@@ -2414,7 +2438,6 @@ include_once __DIR__ . '/../../components/admin_sidebar.php';
         modal.classList.add('show');
         
         const action = type === 'medicine' ? 'get_edit_medicine_data' : 'get_edit_equipment_data';
-        
         const formData = new FormData();
         formData.append('action', action);
         formData.append('id', id);
@@ -2422,17 +2445,10 @@ include_once __DIR__ . '/../../components/admin_sidebar.php';
         
         fetch(window.location.href, { method: 'POST', body: formData })
             .then(res => res.text())
-            .then(html => {
-                content.innerHTML = html;
-            })
-            .catch(err => {
-                content.innerHTML = '<p style="color:var(--page-danger);text-align:center;padding:20px;">Error loading data</p>';
-            });
+            .then(html => { content.innerHTML = html; })
+            .catch(err => { content.innerHTML = '<p style="color:var(--page-danger);text-align:center;padding:20px;">Error loading data</p>'; });
     }
     
-    // ================================================================
-    // OPEN DELETE MODAL
-    // ================================================================
     function openDeleteModal(id, name, type, fromView) {
         document.getElementById('deleteItemName').textContent = name;
         document.getElementById('deleteActionInput').value = type === 'medicine' ? 'delete_medicine' : 'delete_equipment';
@@ -2441,23 +2457,15 @@ include_once __DIR__ . '/../../components/admin_sidebar.php';
         document.getElementById('deleteModal').classList.add('show');
     }
     
-    // ================================================================
-    // CLOSE MODAL
-    // ================================================================
     function closeModal(id) {
         document.getElementById(id).classList.remove('show');
     }
     
-    // ================================================================
-    // TAB SWITCHING
-    // ================================================================
     function switchTab(tab) {
         document.querySelectorAll('.tab-content').forEach(el => el.classList.remove('active'));
         document.querySelectorAll('.tab-btn').forEach(el => el.classList.remove('active'));
-        
         document.getElementById('tab-' + tab).classList.add('active');
         event.target.closest('.tab-btn').classList.add('active');
-        
         const url = new URL(window.location);
         url.searchParams.set('tab', tab);
         window.history.replaceState({}, '', url);
@@ -2473,7 +2481,6 @@ include_once __DIR__ . '/../../components/admin_sidebar.php';
         if (wrap) wrap.scrollBy({ left: dir === 'left' ? -300 : 300, behavior: 'smooth' });
     }
     
-    // Auto-search medicines
     const medSearchInput = document.getElementById('medSearchInput');
     if (medSearchInput) {
         medSearchInput.addEventListener('input', function() {
@@ -2483,27 +2490,17 @@ include_once __DIR__ . '/../../components/admin_sidebar.php';
             const countEl = document.getElementById('medSearchCount');
             const noResults = document.getElementById('medNoResults');
             let visible = 0;
-            
             rows.forEach(row => {
                 const match = row.dataset.search.includes(q);
                 row.style.display = match ? '' : 'none';
                 if (match) visible++;
             });
-            
-            if (q.length > 0) {
-                info.style.display = 'inline-flex';
-                countEl.textContent = visible;
-            } else {
-                info.style.display = 'none';
-            }
-            
-            if (noResults) {
-                noResults.style.display = (visible === 0 && q.length > 0) ? '' : 'none';
-            }
+            if (q.length > 0) { info.style.display = 'inline-flex'; countEl.textContent = visible; }
+            else { info.style.display = 'none'; }
+            if (noResults) noResults.style.display = (visible === 0 && q.length > 0) ? '' : 'none';
         });
     }
     
-    // Auto-search equipment
     const equipSearchInput = document.getElementById('equipSearchInput');
     if (equipSearchInput) {
         equipSearchInput.addEventListener('input', function() {
@@ -2513,41 +2510,24 @@ include_once __DIR__ . '/../../components/admin_sidebar.php';
             const countEl = document.getElementById('equipSearchCount');
             const noResults = document.getElementById('equipNoResults');
             let visible = 0;
-            
             rows.forEach(row => {
                 const match = row.dataset.search.includes(q);
                 row.style.display = match ? '' : 'none';
                 if (match) visible++;
             });
-            
-            if (q.length > 0) {
-                info.style.display = 'inline-flex';
-                countEl.textContent = visible;
-            } else {
-                info.style.display = 'none';
-            }
-            
-            if (noResults) {
-                noResults.style.display = (visible === 0 && q.length > 0) ? '' : 'none';
-            }
+            if (q.length > 0) { info.style.display = 'inline-flex'; countEl.textContent = visible; }
+            else { info.style.display = 'none'; }
+            if (noResults) noResults.style.display = (visible === 0 && q.length > 0) ? '' : 'none';
         });
     }
     
-    // ================================================================
-    // TOGGLE CATEGORY / UNIT (edit form)
-    // ================================================================
     function toggleCategoryEdit() {
         const sel = document.getElementById('editCategorySelect');
         const manual = document.getElementById('editCategoryManual');
         if (manual.style.display === 'none') {
-            manual.style.display = 'block';
-            sel.required = false;
-            manual.required = true;
-            manual.focus();
+            manual.style.display = 'block'; sel.required = false; manual.required = true; manual.focus();
         } else {
-            manual.style.display = 'none';
-            sel.required = true;
-            manual.required = false;
+            manual.style.display = 'none'; sel.required = true; manual.required = false;
         }
     }
     
@@ -2555,14 +2535,9 @@ include_once __DIR__ . '/../../components/admin_sidebar.php';
         const sel = document.getElementById('editUnitSelect');
         const manual = document.getElementById('editUnitManual');
         if (manual.style.display === 'none') {
-            manual.style.display = 'block';
-            sel.required = false;
-            manual.required = true;
-            manual.focus();
+            manual.style.display = 'block'; sel.required = false; manual.required = true; manual.focus();
         } else {
-            manual.style.display = 'none';
-            sel.required = true;
-            manual.required = false;
+            manual.style.display = 'none'; sel.required = true; manual.required = false;
         }
     }
     
@@ -2570,14 +2545,9 @@ include_once __DIR__ . '/../../components/admin_sidebar.php';
         const sel = document.getElementById('editEquipCategorySelect');
         const manual = document.getElementById('editEquipCategoryManual');
         if (manual.style.display === 'none') {
-            manual.style.display = 'block';
-            sel.required = false;
-            manual.required = true;
-            manual.focus();
+            manual.style.display = 'block'; sel.required = false; manual.required = true; manual.focus();
         } else {
-            manual.style.display = 'none';
-            sel.required = true;
-            manual.required = false;
+            manual.style.display = 'none'; sel.required = true; manual.required = false;
         }
     }
     
@@ -2585,20 +2555,12 @@ include_once __DIR__ . '/../../components/admin_sidebar.php';
         const sel = document.getElementById('editEquipUnitSelect');
         const manual = document.getElementById('editEquipUnitManual');
         if (manual.style.display === 'none') {
-            manual.style.display = 'block';
-            sel.required = false;
-            manual.required = true;
-            manual.focus();
+            manual.style.display = 'block'; sel.required = false; manual.required = true; manual.focus();
         } else {
-            manual.style.display = 'none';
-            sel.required = true;
-            manual.required = false;
+            manual.style.display = 'none'; sel.required = true; manual.required = false;
         }
     }
     
-    // ================================================================
-    // ✅ V12: AUTO-OPEN VIEW MODAL kama ?view=ID ipo kwenye URL
-    // ================================================================
     document.addEventListener('DOMContentLoaded', function() {
         const urlParams = new URLSearchParams(window.location.search);
         const viewId = urlParams.get('view');
